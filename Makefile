@@ -16,7 +16,7 @@ deps:
 	$(LUAROCKS) install luaposix
 	# luaossl: native PBKDF2. Without it password verification runs in pure
 	# Lua and costs seconds-to-minutes of reactor time per login (see the
-	# table in src/server/auth.lua). Needs libssl headers: on Debian/Ubuntu
+	# table in src/security/auth.lua). Needs libssl headers: on Debian/Ubuntu
 	# `apt-get install libssl-dev`.
 	$(LUAROCKS) install luaossl
 	# luasec: TLS for the client, metrics, cluster and replication listeners
@@ -40,7 +40,7 @@ smoke:
 	$(LUA) spec/storage_smoke.lua
 
 lint:
-	luacheck src bin main.lua spec
+	luacheck src bin main.lua spec examples
 
 check: lint test smoke
 
@@ -51,7 +51,7 @@ gateway:
 	$(LUA) -e "arg[0]='moonmq-gateway'" bin/gateway.lua
 
 example:
-	$(LUA) src/examples/tcp_client.lua
+	$(LUA) examples/tcp_client.lua
 
 hash:
 	@test -n "$(PASSWORD)" || (echo "usage: make hash PASSWORD=mypass [ITER=10000] [SCRAM=1]" && exit 1)

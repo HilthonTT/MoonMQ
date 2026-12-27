@@ -436,7 +436,7 @@ readability for the same reason. luasec reports that as `wantread`/`wantwrite`,
 and the only correct response is to wait on the direction the TLS layer asked
 for.
 
-That is `Reactor:park` (`src/server/reactor.lua`), and it is what
+That is `Reactor:park` (`src/net/reactor.lua`), and it is what
 `read_exact`, `send_all`, `tls_handshake` and the HTTP header readers all go
 through. The handshake itself runs as a yielding loop in the accepting
 connection's own coroutine, so one peer that opens a socket and then says

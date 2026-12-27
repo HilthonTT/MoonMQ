@@ -48,7 +48,7 @@ assert(c:produce("orders", "key-1", "payload", { ["trace-id"] = "abc123" }))
 local res = assert(c:join_group("billing", { "orders" }))
 ```
 
-More in [docs/client.md](docs/client.md) and `src/examples/`.
+More in [docs/client.md](docs/client.md) and `examples/`.
 
 > [!WARNING]
 > With no credential configured the broker starts **open**, every listener is

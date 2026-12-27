@@ -1,5 +1,5 @@
 local socket           = require("socket")
-local Reactor          = require("src.server.reactor")
+local Reactor          = require("src.net.reactor")
 local fs_m             = require("src.io.fs")
 local proto            = require("src.wire.protocol")
 local Connection       = require("src.server.connection")
@@ -10,24 +10,13 @@ local brk_m            = require("src.broker")
 local prd_m            = require("src.broker.producer")
 local metrics          = require("src.metrics")
 local MetricsHttp      = require("src.server.metrics_http")
+local metrics_catalog  = require("src.server.metrics_catalog")
+local builders         = require("src.server.builders")
 local tls_m            = require("src.io.tls")
-local Replicator       = require("src.server.replicator")
-local ReplicaServer    = require("src.server.replica_server")
-local replica_m        = require("src.server.replica")
-local ReplicationGroup = require("src.replication.group")
-local ReplicaFetcher   = require("src.replication.fetcher")
+local ReplicaServer    = require("src.replication.replica_server")
 local version_m        = require("src.core.version")
-local Assignments      = require("src.cluster.assignments")
-local Peer             = require("src.cluster.peer")
-local Router           = require("src.cluster.router")
-local Reassigner       = require("src.cluster.reassigner")
 local ClusterServer    = require("src.cluster.cluster_server")
 local BalanceLoop      = require("src.cluster.balance_loop")
-local ControllerFence  = require("src.cluster.controller_fence")
-local RaftStore        = require("src.cluster.raft.store")
-local RaftNode         = require("src.cluster.raft.node")
-local RaftService      = require("src.cluster.raft.service")
-local RaftFence        = require("src.cluster.raft.fence")
 local log              = require("src.log.logger").get("server")
 
 local ACKS_BY_NAME = {
@@ -35,66 +24,6 @@ local ACKS_BY_NAME = {
     leader = prd_m.AckMode.AckLeader,
     all    = prd_m.AckMode.AckAll,
 }
-
-local function build_replicator(reactor, rc)
-    if not rc or not rc.enabled then return nil end
-    local role = rc.role or "leader"
-    if role ~= "leader" and role ~= "both" then return nil end
-    local followers = {}
-    for _, peer in ipairs(rc.peers or {}) do
-        followers[#followers + 1] = {
-            id     = peer.id,
-            client = replica_m.ReplicaClient.new(peer.address, rc.ack_timeout,
-                { tls = rc.tls, token = rc.token }),
-        }
-    end
-    if #followers == 0 then return nil end
-    return Replicator.new(reactor, rc.replica_id or 1, followers, {
-        lag_max     = rc.lag_max,
-        ack_timeout = rc.ack_timeout,
-    })
-end
-
-local function build_group(reactor, broker, rc, data_dir)
-    local fo = rc.failover
-    local members = {}
-    for _, peer in ipairs(rc.peers or {}) do
-        if peer.id == nil or type(peer.address) ~= "string" then
-            return nil, "Replication.Peers entries need Id and Address for failover"
-        end
-        members[#members + 1] = {
-            id             = tostring(peer.id),
-            address        = peer.address,
-            client_address = peer.client_address,
-        }
-    end
-    local role = rc.role or "leader"
-    local group, err = ReplicationGroup.new({
-        id              = tostring(rc.replica_id or 1),
-        data_dir        = data_dir,
-        broker          = broker,
-        reactor         = reactor,
-        members         = members,
-        client_address  = rc.client_address,
-        preferred       = role == "leader" or role == "both",
-        token           = rc.token,
-        tls             = rc.tls,
-        election_min    = fo.election_min,
-        election_max    = fo.election_max,
-        heartbeat_s     = fo.heartbeat_s,
-        rpc_timeout     = fo.rpc_timeout,
-        commit_wait     = fo.commit_wait,
-        max_log_entries = fo.max_log_entries,
-        isr_lag_s       = fo.isr_lag_s,
-        min_isr         = fo.min_isr,
-        max_fetch_wait  = fo.max_fetch_wait,
-        max_fetch_bytes = fo.max_fetch_bytes,
-        ack_timeout     = rc.ack_timeout,
-    })
-    if not group then return nil, err end
-    ReplicaFetcher.new(group)
-    return group
-end
 
 local DEFAULT_MAX_FRAME           = 1 * 1024 * 1024
 local DEFAULT_MAX_PENDING_BYTES   = 16 * 1024 * 1024
@@ -118,10 +47,13 @@ local DEFAULT_MAX_GROUPS = 1024
 local DEFAULT_CLEANER_TICK_INTERVAL_S = 5
 local DEFAULT_PRODUCER_EXPIRY_S       = 24 * 60 * 60
 local DEFAULT_PRODUCER_EXPIRY_CHECK_INTERVAL_S = 300
-local TLS_RELOAD_POLL_S = 1
 
 local Server = {}
 Server.__index = Server
+
+for _, mixin in ipairs({ require("src.server.reload"), (require("src.server.snapshot")) }) do
+    for name, fn in pairs(mixin) do Server[name] = fn end
+end
 
 function Server.new(opts)
     opts = opts or {}
@@ -144,75 +76,9 @@ function Server.new(opts)
     metrics.set("moonmq_topic_count", #broker:list_topics())
 
     local vinfo = version_m.GetVersionInfo()
-    metrics.describe("moonmq_build_info", "gauge", "Build metadata; value is always 1.")
+    metrics_catalog.describe_all()
     metrics.set("moonmq_build_info", 1,
         { version = vinfo.version, commit = vinfo.git_commit })
-    metrics.describe("moonmq_topic_count", "gauge", "Number of user topics.")
-    metrics.describe("moonmq_connections_open", "gauge", "Currently open connections.")
-    metrics.describe("moonmq_connections_refused_fd_total", "counter",
-        "Connections refused because their descriptor exceeded the select limit.")
-    metrics.describe("moonmq_produce_records_total", "counter", "Records produced.")
-    metrics.describe("moonmq_fetch_records_total", "counter", "Records delivered to consumers.")
-    metrics.describe("moonmq_produce_batches_total", "counter",
-        "PRODUCE_BATCH frames accepted (records land in moonmq_produce_records_total).")
-    metrics.describe("moonmq_producers_expired_total", "counter",
-        "Idle durable producer identities expired from __producer_state.")
-    metrics.describe("moonmq_nack_total", "counter",
-        "Processing failures reported by consumers via NACK.")
-    metrics.describe("moonmq_dlq_records_total", "counter",
-        "Records moved to a dead-letter topic.")
-    metrics.describe("moonmq_dlq_dropped_total", "counter",
-        "Records from a dead-letter topic dropped after exhausting their deliveries.")
-    metrics.describe("moonmq_txn_timeouts_total", "counter",
-        "Transactions aborted for exceeding Server.TransactionTimeout.")
-    metrics.describe("moonmq_authz_denied_total", "counter",
-        "Requests refused by an ACL, labelled by resource and operation.")
-    metrics.describe("moonmq_quota_throttled_total", "counter",
-        "Requests refused or delayed by a quota, labelled by scope and dimension.")
-    metrics.describe("moonmq_auth_success_total", "counter",
-        "Successful authentications, labelled by mechanism.")
-    metrics.describe("moonmq_auth_failures_total", "counter",
-        "Failed authentications, labelled by mechanism.")
-    metrics.describe("moonmq_metrics_http_unauthorized_total", "counter",
-        "Metrics-endpoint requests refused for missing or bad credentials.")
-    metrics.describe("moonmq_raft_term", "gauge",
-        "Current controller-consensus term on this broker.")
-    metrics.describe("moonmq_raft_is_controller", "gauge",
-        "1 when this broker is the elected controller, 0 otherwise.")
-    metrics.describe("moonmq_raft_commit_index", "gauge",
-        "Highest committed index in the controller metadata log.")
-    metrics.describe("moonmq_raft_elections_total", "counter",
-        "Controller elections this broker has started.")
-    metrics.describe("moonmq_replication_is_leader", "gauge",
-        "1 when this replica is the elected replication leader serving clients.")
-    metrics.describe("moonmq_replication_epoch", "gauge",
-        "Current replication leader epoch.")
-    metrics.describe("moonmq_replication_isr_size", "gauge",
-        "Replicas in the committed in-sync set, the leader included.")
-    metrics.describe("moonmq_replication_isr_shrinks_total", "counter",
-        "Replicas dropped from the in-sync set for falling behind.")
-    metrics.describe("moonmq_replication_isr_expands_total", "counter",
-        "Replicas added back to the in-sync set after catching up.")
-    metrics.describe("moonmq_replication_leader_changes_total", "counter",
-        "Times this replica took over as replication leader.")
-    metrics.describe("moonmq_replication_truncations_total", "counter",
-        "Partition logs truncated to match a new leader.")
-    metrics.describe("moonmq_replication_fetched_records_total", "counter",
-        "Records a follower copied from the replication leader.")
-    metrics.describe("moonmq_tls_handshakes_total", "counter",
-        "Completed TLS handshakes across every listener.")
-    metrics.describe("moonmq_tls_reloads_total", "counter",
-        "TLS listener configurations revalidated and swapped in on SIGHUP.")
-    metrics.describe("moonmq_tls_reload_failures_total", "counter",
-        "SIGHUP reloads refused because the new certificate or key was unusable.")
-    metrics.describe("moonmq_auth_reloads_total", "counter",
-        "User, ACL and quota configurations swapped in on SIGHUP.")
-    metrics.describe("moonmq_auth_reload_failures_total", "counter",
-        "SIGHUP user reloads refused; the running users, ACLs and quotas were kept.")
-    metrics.describe("moonmq_tls_handshake_failures_total", "counter",
-        "TLS handshakes that failed: an untrusted or missing client "
-        .. "certificate, a plaintext client on a TLS port, or a stalled peer.")
-
     local reactor = Reactor.new({ fd_limit = opts.fd_limit })
 
     local fd_reserve = opts.fd_reserve or DEFAULT_FD_RESERVE
@@ -230,111 +96,18 @@ function Server.new(opts)
     local replicator, group
     if failover then
         local gerr
-        group, gerr = build_group(reactor, broker, rc, opts.data_dir)
+        group, gerr = builders.group(reactor, broker, rc, opts.data_dir)
         if not group then return nil, gerr end
         replicator = group
         broker.high_watermark = function(topic, partition)
             return group:high_watermark(topic, partition)
         end
     else
-        replicator = build_replicator(reactor, opts.replication)
+        replicator = builders.replicator(reactor, opts.replication)
     end
 
-    local cluster = nil
-    local cc = opts.cluster
-    if cc and cc.enabled ~= false then
-        assert(type(cc.broker_id) == "string" and #cc.broker_id > 0,
-            "cluster.broker_id required")
-        local assignments, aerr = Assignments.new(opts.data_dir, cc.broker_id)
-        if not assignments then return nil, aerr end
-
-        local fence, ferr = ControllerFence.new(opts.data_dir)
-        if not fence then return nil, ferr end
-
-        local peers = {}
-        local addresses, tokens, member_ids = {}, {}, { cc.broker_id }
-        for _, p in ipairs(cc.peers or {}) do
-            peers[p.id] = Peer.new(p.id, p.address,
-                { token = p.token or cc.token, timeout = cc.peer_timeout,
-                  tls = cc.tls })
-            addresses[p.id]  = p.address
-            tokens[p.id]     = p.token or cc.token
-            member_ids[#member_ids + 1] = p.id
-        end
-
-        broker.cluster_assignments = assignments
-
-        local raft_node, raft_service
-        local rf = cc.raft
-        if rf and rf.enabled ~= false then
-            local store, rerr = RaftStore.new(opts.data_dir)
-            if not store then return nil, rerr end
-
-            raft_node = RaftNode.new({
-                id              = cc.broker_id,
-                peers           = member_ids,
-                store           = store,
-                election_min    = rf.election_min,
-                election_max    = rf.election_max,
-                max_log_entries = rf.max_log_entries,
-                apply = function(entry)
-                    if entry.kind ~= RaftNode.KIND_OWNER then return true end
-                    local d = entry.data
-                    if type(d) ~= "table"
-                       or not Assignments.validate(d.topic, d.partition, d.owner) then
-                        return true
-                    end
-                    return assignments:set_owner(d.topic, d.partition, d.owner)
-                end,
-                snapshot = function()
-                    return { owners = assignments:entries() }
-                end,
-                restore = function(state)
-                    return assignments:replace(
-                        type(state) == "table" and state.owners or {})
-                end,
-            })
-
-            raft_service = RaftService.new({
-                node        = raft_node,
-                reactor     = reactor,
-                addresses   = addresses,
-                tokens      = tokens,
-                token       = cc.token,
-                tls         = cc.tls,
-                heartbeat_s = rf.heartbeat_s,
-                rpc_timeout = rf.rpc_timeout,
-                commit_wait = rf.commit_wait,
-            })
-            fence = RaftFence.new(raft_node)
-        end
-
-        cluster = {
-            broker_id   = cc.broker_id,
-            assignments = assignments,
-            peers       = peers,
-            router      = Router.new({
-                assignments = assignments, peers = peers, self_id = cc.broker_id,
-            }),
-            reassigner  = Reassigner.new({
-                broker = broker, assignments = assignments, peers = peers,
-                self_id = cc.broker_id, reactor = reactor,
-                batch_bytes = cc.batch_bytes,
-                raft_commit = raft_service and function(topic, partition, owner)
-                    return raft_service:commit(RaftNode.KIND_OWNER, {
-                        topic = topic, partition = partition, owner = owner,
-                    })
-                end or nil,
-            }),
-            host  = cc.host or "127.0.0.1",
-            port  = cc.port,
-            token = cc.token,
-            fence = fence,
-            raft  = raft_node,
-            raft_service = raft_service,
-            server_tls = cc.server_tls,
-        }
-    end
+    local cluster, clerr = builders.cluster(reactor, broker, opts.cluster, opts.data_dir)
+    if clerr then return nil, clerr end
 
     local acks = opts.acks
     if type(acks) == "string" then acks = ACKS_BY_NAME[acks:lower()] end
@@ -661,108 +434,6 @@ function Server:_install_signal_handlers()
     end
 end
 
-function Server:reload_tls()
-    local reloaded, rotated, errors = tls_m.reload_all()
-    for _, err in ipairs(errors) do
-        log:error("TLS reload: %s", err)
-    end
-    if reloaded > 0 then metrics.inc("moonmq_tls_reloads_total", reloaded) end
-    if #errors > 0 then
-        metrics.inc("moonmq_tls_reload_failures_total", #errors)
-    end
-    log:info("TLS reload: %d listener(s) revalidated, %d certificate(s) changed, "
-        .. "%d refused", reloaded, rotated, #errors)
-    return reloaded, rotated, errors
-end
-
-function Server:_refuse_auth_reload(reason)
-    metrics.inc("moonmq_auth_reload_failures_total", 1)
-    log:error("user reload refused, keeping the running users: %s", reason)
-    return nil, reason
-end
-
-function Server:reload_auth()
-    if not self.auth_loader then
-        return nil, "no config loader"
-    end
-    local store, quotas, err = self.auth_loader()
-    if err then return self:_refuse_auth_reload(err) end
-
-    if not self.authenticator then
-        if store then
-            return self:_refuse_auth_reload(
-                "the broker started OPEN; enabling authentication needs a restart")
-        end
-        return true, 0, 0
-    end
-    if not store then
-        return self:_refuse_auth_reload(
-            "the new config has no users, which would make the broker OPEN; "
-            .. "that needs a restart")
-    end
-
-    self.authenticator:replace_store(store)
-    if self.quotas and quotas then
-        self.quotas:replace_specs(quotas)
-    elseif self.quotas then
-        self.quotas:replace_specs(nil)
-    else
-        self.quotas = quotas
-    end
-
-    local updated, dropped, revoked = {}, {}, {}
-    for _, conn in pairs(self.connections_by_id) do
-        if conn.principal then
-            local principal = self.authenticator:principal(conn.principal.username)
-            if principal then
-                conn.principal = principal
-                local lost = handlers.revoked_read(conn)
-                if lost then
-                    revoked[#revoked + 1] = { conn = conn, what = lost }
-                else
-                    updated[#updated + 1] = conn
-                end
-            else
-                dropped[#dropped + 1] = conn
-            end
-        end
-    end
-    for _, conn in ipairs(dropped) do
-        log:info("conn=%s user %q was removed, closing", conn.id_short,
-            conn.username or "?")
-        conn:close(Connection.REASON_AUTH_FAILED, proto.ERR_AUTH_FAILED,
-            "user removed")
-    end
-    for _, r in ipairs(revoked) do
-        log:info("conn=%s user %q lost read access to %s, closing", r.conn.id_short,
-            r.conn.username or "?", r.what)
-        r.conn:close(Connection.REASON_AUTH_FAILED, proto.ERR_NOT_AUTHORIZED,
-            "read access revoked: " .. r.what)
-        dropped[#dropped + 1] = r.conn
-    end
-
-    metrics.inc("moonmq_auth_reloads_total", 1)
-    log:info("users reloaded: %d user(s): %s; %d connection(s) updated, %d closed",
-        store:count(), store:describe(), #updated, #dropped)
-    return true, #updated, #dropped
-end
-
-function Server:_run_tls_reload_watch()
-    while self.running do
-        self.reactor:sleep(TLS_RELOAD_POLL_S)
-        if self.tls_reload_requested then
-            self.tls_reload_requested = false
-            local ok, err = pcall(self.reload_tls, self)
-            if not ok then log:error("TLS reload failed: %s", tostring(err)) end
-        end
-        if self.auth_reload_requested then
-            self.auth_reload_requested = false
-            local ok, err = pcall(self.reload_auth, self)
-            if not ok then self:_refuse_auth_reload(tostring(err)) end
-        end
-    end
-end
-
 function Server:start()
     local _, err = self.reactor:listen(self.host, self.port,
         function(sock, peer, ip) self:_handle(sock, peer, ip) end,
@@ -954,69 +625,6 @@ function Server:stop()
             proto.ERR_INTERNAL, "server shutting down")
     end
     self.reactor:stop()
-end
-
-function Server:snapshot()
-    local topics = self.broker:list_topics()
-    table.sort(topics)
-    local truncated = false
-    if #topics > self.max_list_topics then
-        local keep = {}
-        for i = 1, self.max_list_topics do keep[i] = topics[i] end
-        topics = keep
-        truncated = true
-    end
-
-    local topic_summaries = {}
-    local with_bytes = {}
-    for _, name in ipairs(topics) do
-        local t = self.broker.topic_manager.topics[name]
-        if t then
-            local parts = t.partitions or {}
-            local total_bytes = 0
-            local total_segments = 0
-            for _, p in ipairs(parts) do
-                total_bytes = total_bytes + (p.offset or 0)
-                total_segments = total_segments + (p.segments and #p.segments or 0)
-            end
-            topic_summaries[#topic_summaries + 1] = {
-                name           = name,
-                partitions     = #parts,
-                bytes_on_disk  = total_bytes,
-                segment_count  = total_segments,
-            }
-            with_bytes[#with_bytes + 1] = topic_summaries[#topic_summaries]
-        end
-    end
-
-    table.sort(with_bytes, function(a, b)
-        return a.bytes_on_disk > b.bytes_on_disk
-    end)
-    local top_n = {}
-    for i = 1, math.min(10, #with_bytes) do top_n[i] = with_bytes[i] end
-
-    return {
-        server = {
-            name     = proto.SERVER_NAME,
-            version  = proto.SERVER_VERSION,
-            protocol = proto.PROTOCOL_VERSION,
-            host     = self.host,
-            port     = self.port,
-        },
-        connections = {
-            open       = self.connections,
-            max        = self.max_connections,
-            max_per_ip = self.max_connections_per_ip,
-        },
-        topics = {
-            count            = #self.broker:list_topics(),
-            max              = self.max_topics,
-            listed           = #topic_summaries,
-            listed_truncated = truncated,
-            top_by_bytes     = top_n,
-        },
-        replication = self.replication_group and self.replication_group:status() or nil,
-    }
 end
 
 return Server

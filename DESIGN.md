@@ -29,7 +29,7 @@ reference, pass a callback or attach a factory — see
 
 ## Process model
 
-One process, one OS thread, one **reactor** (`src/server/reactor.lua`) — a
+One process, one OS thread, one **reactor** (`src/net/reactor.lua`) — a
 cooperative coroutine scheduler over LuaSocket's select loop. Every connection
 gets reader/sender/heartbeat coroutines; background jobs (group reaper,
 retention cleaner tick, producer-state expiry, balance loop) are just more
@@ -46,22 +46,31 @@ Layers, wire down to disk. Each directory depends only on the ones below it
 
 ```
 main.lua           CLI entrypoint: commands, config + logging, server boot
-                   (config → Server options lives in src/server/options.lua)
+                   (config → Server options lives in src/config/options.lua)
 bin/               operational tools (HTTP gateway, password hasher)
+examples/          runnable client examples
 src/
-  server/          TCP front-end: reactor loop, framing, connection lifecycle,
-                   opcode handlers, group coordination, metrics HTTP, and the
-                   security layer: users (store) + auth (credentials, lockout)
-                   + scram (SCRAM-SHA-256) + acl (permissions) + quota (buckets)
+  server/          TCP front-end: listener + lifecycle (server.lua), subsystem
+                   wiring (builders.lua), SIGHUP reload, connection state,
+                   group coordination, metrics HTTP
+  server/handlers/ one module per opcode area (session, produce, consume,
+                   topics, groups, transactions) over a shared common.lua
+  gateway/         HTTP gateway: broker connection pool, HTTP parsing, routes
+  config/          appsettings loading and its mapping to Server options
+  security/        users (store) + auth (credentials, lockout) + scram
+                   (SCRAM-SHA-256) + acl (permissions) + quota (buckets)
+  net/             reactor loop, frame reader, small HTTP/1.1 helpers
   client/          network client (speaks the wire protocol over TCP)
-  wire/            binary protocol codec, shared by server and client
+  wire/            binary protocol codec, shared by server and client:
+                   constants + encoder + decoder behind protocol.lua
   broker/          domain layer: Broker facade, in-process Producer/Consumer,
                    ConsumerGroup FSM, DLQ, transaction coordinator
   cluster/         multi-broker: ownership table, inter-broker HTTP + peer
                    client, partition reassigner, produce router, balance loop
-  cluster/raft/    controller consensus: persistent log store, node state
-                   machine, reactor-native RPC, replication service
-  replication/     automatic failover: the replication Raft group, follower
+  raft/            consensus shared by the cluster controller and replication:
+                   persistent log store, node state machine, RPC, service
+  replication/     leader shipping (replicator + replica client/server) and
+                   automatic failover: the replication Raft group, follower
                    fetcher, leader-epoch cache, inter-replica wire codec
   autobalancer/    pure decision engine: cluster model, windowed load samples,
                    distribution goals, anomaly detector
@@ -79,15 +88,15 @@ src/
   fsm/ chaos/      state-machine library · fault-injecting producer wrapper
   repl/            interactive MQL console (sql/ lexer→parser→executor)
   vendor/          vendored third-party code (sha2)
-  examples/        runnable client examples
-spec/              busted test suite + standalone storage smoke test
+spec/              busted suite, one directory per area (spec/regression/ holds
+                   the bug-fix specs) + standalone storage smoke test
 ```
 
 ## Produce path
 
 ```
 client ──frame──> server/connection.lua   (framing, state machine, deadlines)
-                  server/handlers.lua     (opcode → handler; PRODUCE decodes,
+                  server/handlers/        (opcode → handler; PRODUCE decodes,
                                            compresses value if requested)
                   broker/producer.lua     (partition pick: keyed FNV-1a or
                                            sticky; acks handling)
@@ -101,7 +110,7 @@ client ──frame──> server/connection.lua   (framing, state machine, deadl
 * `acks=leader` — ack after fsync. Concurrent producers coalesce into ONE
   fsync via the group committer (`storage/group_committer.lua`).
 * `acks=all` — additionally wait until every configured follower's LEO
-  covers the record (`server/replicator.lua`), or, with failover, every
+  covers the record (`replication/replicator.lua`), or, with failover, every
   member of the in-sync replica set (`replication/group.lua`).
 
 ## Storage
@@ -193,7 +202,7 @@ means the member was reaped — re-`join_group`. Joining a second group on one
 connection is rejected with `GROUP_CONFLICT`.
 
 A runnable in-process walkthrough of the whole lifecycle lives at
-`src/examples/consumer_group.lua`.
+`examples/consumer_group.lua`.
 
 ## Batching
 
@@ -240,7 +249,7 @@ their reads at the Last Stable Offset and filter aborted data records via
 
 Two orthogonal features:
 
-* **Replication** (`server/replicator.lua` + `replica_server.lua`):
+* **Replication** (`replication/replicator.lua` + `replica_server.lua`):
   single-leader full-copy for durability. The leader ships every record to
   followers over `POST /replicate`; `acks=all` blocks on follower LEOs. No
   election.
@@ -261,7 +270,7 @@ Two orthogonal features:
   transactional produce works across brokers. See
   [docs/cluster.md](docs/cluster.md).
 
-* **Controller consensus** (`src/cluster/raft/`, optional): a replicated log
+* **Controller consensus** (`src/raft/`, optional): a replicated log
   over cluster *metadata* only — which broker is controller, which broker owns
   which partition. It makes the epoch on `/cluster/*` requests a majority-agreed
   Raft term instead of a local monotonic counter, and confines the balance loop
@@ -324,7 +333,7 @@ pre-auth.
 enforcement, then delegates to `src/server/connection.lua`. Each `Connection`
 runs three coroutines — reader, sender (bounded send queue), heartbeat probe —
 driven by a `new → greeted → authenticated → closed` state machine, with
-framing isolated in `src/server/framer.lua` and 16-byte connection/correlation
+framing isolated in `src/net/framer.lua` and 16-byte connection/correlation
 IDs from `src/core/uuid.lua`. A watchdog drops connections that fail to
 authenticate within `HandshakeDeadline`.
 
@@ -388,9 +397,9 @@ such as a connection id.
 
 | If you want to understand… | Start at |
 | --- | --- |
-| the event loop | `src/server/reactor.lua` (~420 lines, self-contained) |
-| a request's lifecycle | `src/server/connection.lua`, then `handlers.lua` |
-| who may do what | `src/server/acl.lua`, then the gates in `handlers.lua` |
+| the event loop | `src/net/reactor.lua` (~420 lines, self-contained) |
+| a request's lifecycle | `src/server/connection.lua`, then `src/server/handlers/` |
+| who may do what | `src/security/acl.lua`, then the gates in `src/server/handlers/common.lua` |
 | TLS | `src/io/tls.lua`, then `Reactor:park` / `tls_handshake` |
 | the wire protocol | `src/wire/protocol.lua` (every frame documented) |
 | the disk format | `src/record/message.lua`, then `storage/segmentation.lua` |

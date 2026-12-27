@@ -1,4 +1,4 @@
-local auth = require("src.server.auth")
+local auth = require("src.security.auth")
 
 local USAGE = "usage: lua bin/moonmq-hash.lua [-|<password>] [iterations] [--scram]\n"
     .. "       with no password argument (or '-') the password is read from stdin\n"

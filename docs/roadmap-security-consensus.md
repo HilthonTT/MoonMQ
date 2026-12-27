@@ -65,7 +65,7 @@ is the right dependency: `ssl.wrap(sock, params)` + `dohandshake()` over
 luasocket sockets, which is what every socket here already is.
 
 **Why it isn't a small patch:** the broker runs its own reactor
-(`src/server/reactor.lua`) with non-blocking sockets. A TLS handshake (and
+(`src/net/reactor.lua`) with non-blocking sockets. A TLS handshake (and
 every TLS read/write) can return `wantread`/`wantwrite` instead of
 completing, so TLS must be woven into the event loop, not wrapped around it:
 
@@ -77,7 +77,7 @@ completing, so TLS must be woven into the event loop, not wrapped around it:
    readiness set. This is the core change; everything else rides on it.
 3. **HTTP servers** (`cluster_server.lua`, `replica_server.lua`,
    `metrics_http.lua` via `http_kit`): same wrap-at-accept, then unchanged.
-4. **HTTP clients** (`cluster/peer.lua`, `server/replica.lua`): luasocket's
+4. **HTTP clients** (`cluster/peer.lua`, `replication/replica_client.lua`): luasocket's
    `http.request` accepts a `create` function — return a TLS-wrapped socket
    there (or switch URLs to `https://` with `ssl.https`), plus CA/verify
    options.
@@ -95,7 +95,7 @@ not exercise the handshake paths at all).
 > **Update (2026-09-08). Shipped as `Server.Cluster.Raft`**, and essentially to
 > this scope: static membership from `Cluster.Peers`, a replicated log carrying
 > controller claims and partition ownership, the data path untouched.
-> `src/cluster/raft/` holds the store, the node state machine, the reactor
+> `src/raft/` holds the store, the node state machine, the reactor
 > service and a `ControllerFence`-shaped adapter, so `cluster_server.lua` and
 > `balance_loop.lua` see the same interface whether consensus is on or off.
 > See [cluster.md](cluster.md).

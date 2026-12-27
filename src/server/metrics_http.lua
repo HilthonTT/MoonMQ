@@ -3,8 +3,8 @@ local metrics  = require("src.metrics")
 local json     = require("dkjson")
 local ct       = require("src.core.ct")
 local b64      = require("src.core.base64")
-local acl_m    = require("src.server.acl")
-local http_kit = require("src.server.http_kit")
+local acl_m    = require("src.security.acl")
+local http_kit = require("src.net.http_kit")
 local log      = require("src.log.logger").get("metrics")
 
 local M = {}

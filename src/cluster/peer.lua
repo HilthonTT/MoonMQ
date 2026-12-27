@@ -3,7 +3,7 @@ local http   = require("socket.http")
 local ltn12  = require("ltn12")
 local json   = require("dkjson")
 local tls_m  = require("src.io.tls")
-local httpk  = require("src.server.http_kit")
+local httpk  = require("src.net.http_kit")
 
 local DEFAULT_TIMEOUT = 5
 local MAX_RESPONSE    = 8 * 1024 * 1024

@@ -92,7 +92,7 @@ client the same way.
 ### Leadership (`src/replication/group.lua`)
 
 The replicas run a second instance of the Raft code the cluster controller
-uses (`src/cluster/raft/`), over `/replication/raft/*` on the replication
+uses (`src/raft/`), over `/replication/raft/*` on the replication
 port. Its log holds two kinds of entry:
 
 * the leadership claim a new Raft leader commits at the start of its term — the

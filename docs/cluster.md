@@ -210,7 +210,7 @@ Three routes carry it, on the existing cluster listener and behind the same
 `X-Cluster-Token` and `Cluster.Tls`: `/cluster/raft/vote`,
 `/cluster/raft/append`, `/cluster/raft/snapshot`. They are exempt from the
 epoch fence, because they are what establishes it. The RPC client is
-reactor-native (`src/cluster/raft/rpc.lua`) rather than blocking
+reactor-native (`src/raft/rpc.lua`) rather than blocking
 `socket.http` — at a 500 ms heartbeat, one unreachable peer must not stall the
 broker for the RPC timeout on every beat.
 

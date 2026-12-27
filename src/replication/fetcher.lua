@@ -1,5 +1,5 @@
 local json    = require("dkjson")
-local rpc     = require("src.cluster.raft.rpc")
+local rpc     = require("src.raft.rpc")
 local wire    = require("src.replication.wire")
 local msg_m   = require("src.record.message")
 local metrics = require("src.metrics")

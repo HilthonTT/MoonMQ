@@ -88,7 +88,7 @@ jobs:
         run: |
           lua5.4 -e '
             local fs   = require("src.io.fs")
-            local auth = require("src.server.auth")
+            local auth = require("src.security.auth")
             assert(fs.backend == "posix",
               "fs backend is " .. fs.backend .. ", expected posix (luaposix missing?)")
             assert(auth.kdf_backend() == "openssl",
@@ -107,7 +107,7 @@ jobs:
           '
 
       - name: Lint (luacheck)
-        run: luacheck src bin main.lua spec
+        run: luacheck src bin main.lua spec examples
 
       - name: Unit + integration tests (busted)
         run: busted --verbose

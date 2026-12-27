@@ -31,10 +31,10 @@ make check         # luacheck + busted + storage smoke test
 Every PR must pass it — CI runs exactly this. Individually:
 
 ```bash
-make lint          # luacheck src bin main.lua spec
+make lint          # luacheck src bin main.lua spec examples
 make test          # busted            (spec/*.lua)
 make smoke         # lua5.4 spec/storage_smoke.lua   (restart/recovery path)
-busted spec/cluster_spec.lua   # one file while iterating
+busted spec/cluster/cluster_spec.lua   # one file while iterating
 ```
 
 ## Conventions
@@ -67,13 +67,13 @@ The codebase is deliberately consistent; match what's around you.
 
 ## Tests
 
-* Specs live in `spec/*_spec.lua` (busted). Use the temp-dir + `rmdir`
+* Specs live in `spec/<area>/*_spec.lua` (busted), mirroring `src/`. Use the temp-dir + `rmdir`
   pattern from `topic_manager_spec.lua`; never write into the repo.
 * `spec/helper.lua` (loaded through `.busted`) closes every `TopicManager` a
   test opened once the test ends, so partition file handles don't leak across
   specs. It does not remove temp dirs — that is still the spec's job.
 * Bug fixes come with a regression test that fails before the fix
-  (`spec/review_fixes_spec.lua` and `spec/bugfix_regression_spec.lua` show
+  (`spec/regression/review_fixes_spec.lua` and `spec/regression/bugfix_regression_spec.lua` show
   the shape).
 * Prefer real components over mocks (real Broker on a temp dir is cheap).
   Mock only at the network boundary — the duck-typed peer/replica clients
@@ -86,7 +86,7 @@ The codebase is deliberately consistent; match what's around you.
   endpoint: document the compatibility story in the PR description (clean
   break vs. read-compat), and update `docs/`.
 * New config keys: map them from `appsettings.json` in
-  `src/server/options.lua`, add a case to `spec/options_spec.lua`, document
+  `src/config/options.lua`, add a case to `spec/server/options_spec.lua`, document
   them in [docs/configuration.md](docs/configuration.md) (or the feature's
   own doc), and give them safe defaults
   (features off, loopback binds). Builders there return `nil, err` instead

@@ -1,7 +1,7 @@
 # Client API
 
 `src/client` is the reference Lua client. Runnable examples:
-`src/examples/tcp_client.lua`, `src/examples/consumer_group.lua`.
+`examples/tcp_client.lua`, `examples/consumer_group.lua`.
 
 ```lua
 local Client = require("src.client")

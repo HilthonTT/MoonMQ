@@ -1,6 +1,6 @@
 local socket          = require("socket")
 local uuid     = require("src.core.uuid")
-local framer   = require("src.server.framer")
+local framer   = require("src.net.framer")
 local proto    = require("src.wire.protocol")
 local metrics  = require("src.metrics")
 local log      = require("src.log.logger").get("server")
