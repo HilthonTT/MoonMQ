@@ -1,6 +1,6 @@
 local M = {}
 
-M.Version   = "0.1.0"
+M.Version   = "0.2.0"
 -- Stamped by the container build (see Dockerfile).
 M.GitCommit = os.getenv("MOONMQ_GIT_COMMIT") or "unknown"
 M.BuildTime = os.getenv("MOONMQ_BUILD_TIME") or "unknown"
