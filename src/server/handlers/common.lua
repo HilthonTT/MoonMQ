@@ -113,10 +113,27 @@ local function charge(server, conn, correl, topic, dim, amount)
     return false
 end
 
+-- Records and bytes are one charge: a produce refused for its bytes must not
+-- have spent the record budget its retry needs.
+local function charge_append(server, conn, correl, topic, records, bytes)
+    local quotas = server.quotas
+    if not quotas then return true end
+
+    local principal = conn.principal and conn.principal.username or nil
+    local ok, retry, scope, dim = quotas:check_all(principal, topic, {
+        { quota_m.DIM_PRODUCE_RECORDS, records },
+        { quota_m.DIM_PRODUCE_BYTES, bytes },
+    })
+    if ok then return true end
+
+    fail(conn, correl, proto.ERR_RATE_LIMITED,
+        "%s quota exceeded on %s; retry in %.2fs", scope, dim, retry or 0)
+    return false
+end
+
 local function charge_produce(server, conn, correl, topic, records, bytes)
     return charge(server, conn, correl, topic, quota_m.DIM_REQUESTS, 1)
-       and charge(server, conn, correl, topic, quota_m.DIM_PRODUCE_RECORDS, records)
-       and charge(server, conn, correl, topic, quota_m.DIM_PRODUCE_BYTES, bytes)
+       and charge_append(server, conn, correl, topic, records, bytes)
 end
 
 local function record_bytes(records)
@@ -140,7 +157,7 @@ local function meter_delivery(server, conn, records, count)
             order[#order + 1] = r.topic
         end
         counts[r.topic] = counts[r.topic] + 1
-        bytes[r.topic]  = bytes[r.topic] + #r.key + #r.value
+        bytes[r.topic]  = bytes[r.topic] + #r.key + #r.value + headers_m.size(r.headers)
     end
 
     local wait = 0
@@ -191,6 +208,24 @@ local function build_stored_message(codec, key, value, txn, headers)
     return msg_m.Message.new(key, stored, 0, attrs, pid, epoch, headers)
 end
 
+-- Checks a client-supplied position before it is stored. Offsets are u64 on the
+-- wire, so one with the top bit set arrives here as a negative integer.
+-- Returns nil when it is usable, or an error code and message.
+local function bad_position(server, topic_name, partition, offset)
+    local topic, terr = server.broker:get_topic(topic_name)
+    if not topic then
+        return proto.ERR_TOPIC_MISSING, terr or "topic missing"
+    end
+    if partition < 1 or partition > #topic.partitions then
+        return proto.ERR_BAD_FRAME, string.format(
+            "partition %d out of range (1..%d)", partition, #topic.partitions)
+    end
+    if offset < 0 then
+        return proto.ERR_BAD_FRAME, "offset out of range"
+    end
+    return nil
+end
+
 local function txn_err_code(code)
     if code == "fenced" then return proto.ERR_PRODUCER_FENCED end
     if code == "state"  then return proto.ERR_INVALID_TXN_STATE end
@@ -206,11 +241,13 @@ M.decode_or_close      = decode_or_close
 M.permitted            = permitted
 M.authorize            = authorize
 M.charge               = charge
+M.charge_append        = charge_append
 M.charge_produce       = charge_produce
 M.record_bytes         = record_bytes
 M.meter_delivery       = meter_delivery
 M.delivery_allowed     = delivery_allowed
 M.build_stored_message = build_stored_message
 M.txn_err_code         = txn_err_code
+M.bad_position         = bad_position
 
 return M

@@ -138,7 +138,8 @@ end
 
 function Coordinator:_persist(txn_id)
     local t = self.txns[txn_id]
-    local rec = msg_m.Message.new(txn_id, encode_txn(t), time_m.now_ms())
+    -- An empty value is a tombstone: compaction drops the transaction.
+    local rec = msg_m.Message.new(txn_id, t and encode_txn(t) or "", time_m.now_ms())
     local part = self.topic.partitions[self:_partition_for(txn_id)]
     local _, werr = part:write_message(rec)
     if werr then return nil, string.format("txn state write failed: %s", werr) end
@@ -166,11 +167,38 @@ function Coordinator:_check_producer(txn_id, pid, epoch)
 end
 
 
+-- Logs the decision before any marker acts on it. If the log refuses, the
+-- in-memory state goes back too: a retry must not take an unlogged decision for
+-- a prepared one, write markers, and have a crash replay the opposite outcome.
+function Coordinator:_prepare(txn_id, t, state)
+    local prev = t.state
+    t.state = state
+    local ok, err = self:_persist(txn_id)
+    if not ok then
+        t.state = prev
+        return nil, err
+    end
+    return true
+end
+
 function Coordinator:begin(txn_id, pid, epoch)
     local okp, perr = self:_check_producer(txn_id, pid, epoch)
     if not okp then return nil, perr, "fenced" end
 
     local t = self.txns[txn_id]
+    if t and t.state == S.ONGOING and t.epoch ~= epoch then
+        -- Left open by an older session this one has fenced, which can no longer
+        -- end it. Waiting for the timeout would lock the new session out and
+        -- hold back every read_committed consumer until then.
+        local pok, prerr = self:_prepare(txn_id, t, S.PREPARE_ABORT)
+        if not pok then return nil, prerr end
+        local fok, ferr, fcode = self:_finish(txn_id, false)
+        if not fok then return nil, ferr, fcode end
+        -- Writing markers can yield, so look again.
+        okp, perr = self:_check_producer(txn_id, pid, epoch)
+        if not okp then return nil, perr, "fenced" end
+        t = self.txns[txn_id]
+    end
     if t and t.state == S.ONGOING then
         return nil, "transaction already in progress", "state"
     end
@@ -185,7 +213,10 @@ function Coordinator:begin(txn_id, pid, epoch)
         started_at = self.now_ms(),
     }
     local ok, err = self:_persist(txn_id)
-    if not ok then return nil, err end
+    if not ok then
+        self.txns[txn_id] = t
+        return nil, err
+    end
     return true
 end
 
@@ -217,7 +248,12 @@ function Coordinator:add_partition(txn_id, pid, epoch, topic, partition, remote)
     t.participants[key] =
         { topic = topic, partition = partition, first_offset = first_offset }
     local ok, err = self:_persist(txn_id)
-    if not ok then return nil, err end
+    if not ok then
+        -- Left in place, a retry would find the partition enrolled and append to
+        -- it, and recovery would not know to abort those records.
+        t.participants[key] = nil
+        return nil, err
+    end
     return true
 end
 
@@ -229,13 +265,17 @@ function Coordinator:add_offsets(txn_id, pid, epoch, group, offsets)
     local okp, perr = self:_check_producer(txn_id, pid, epoch)
     if not okp then return nil, perr, "fenced" end
 
+    local before = #t.pending_offsets
     for _, o in ipairs(offsets) do
         t.pending_offsets[#t.pending_offsets + 1] = {
             group = group, topic = o.topic, partition = o.partition, offset = o.offset,
         }
     end
     local ok, err = self:_persist(txn_id)
-    if not ok then return nil, err end
+    if not ok then
+        for i = #t.pending_offsets, before + 1, -1 do t.pending_offsets[i] = nil end
+        return nil, err
+    end
     return true
 end
 
@@ -307,8 +347,23 @@ function Coordinator:_write_marker(participant, marker, pid, epoch, txn_id)
     return true, moffset
 end
 
+-- Writing a marker waits for a group commit, so a second END_TXN, the timeout
+-- sweep or a disconnect can get here while the first is suspended. Running both
+-- lets the slower one write its markers after the producer has begun its next
+-- transaction, and its aborted range then covers records that go on to commit.
 function Coordinator:_finish(txn_id, commit)
     local t = self.txns[txn_id]
+    if t.finishing then
+        return nil, "transaction is already being completed; retry END_TXN", "state"
+    end
+    t.finishing = true
+    local called, ok, err = pcall(self._finish_exclusive, self, txn_id, t, commit)
+    t.finishing = nil
+    if not called then return nil, tostring(ok) end
+    return ok, err
+end
+
+function Coordinator:_finish_exclusive(txn_id, t, commit)
     local marker = commit and MARKER_COMMIT or MARKER_ABORT
 
     for _, p in pairs(t.participants) do
@@ -343,8 +398,7 @@ function Coordinator:_finish(txn_id, commit)
         end
     end
 
-    t.state = commit and S.COMPLETE_COMMIT or S.COMPLETE_ABORT
-    return self:_persist(txn_id)
+    return self:_prepare(txn_id, t, commit and S.COMPLETE_COMMIT or S.COMPLETE_ABORT)
 end
 
 function Coordinator:end_txn(txn_id, pid, epoch, commit)
@@ -372,8 +426,7 @@ function Coordinator:end_txn(txn_id, pid, epoch, commit)
     local okp, perr = self:_check_producer(txn_id, pid, epoch)
     if not okp then return nil, perr, "fenced" end
 
-    t.state = commit and S.PREPARE_COMMIT or S.PREPARE_ABORT
-    local ok, err = self:_persist(txn_id)
+    local ok, err = self:_prepare(txn_id, t, commit and S.PREPARE_COMMIT or S.PREPARE_ABORT)
     if not ok then return nil, err end
 
     return self:_finish(txn_id, commit)
@@ -391,7 +444,7 @@ function Coordinator:expire(timeout_s, now_ms)
 
     local due = {}
     for txn_id, t in pairs(self.txns) do
-        if in_flight(t) and not t.expiring then
+        if in_flight(t) and not t.finishing then
             t.started_at = t.started_at or now_ms
             if now_ms - t.started_at >= limit_ms then due[#due + 1] = txn_id end
         end
@@ -401,16 +454,13 @@ function Coordinator:expire(timeout_s, now_ms)
     local expired = {}
     for _, txn_id in ipairs(due) do
         local t = self.txns[txn_id]
-        if t and in_flight(t) and not t.expiring then
-            t.expiring = true
+        if t and in_flight(t) and not t.finishing then
             local commit = t.state == S.PREPARE_COMMIT
             local ok, err = true, nil
             if t.state == S.ONGOING then
-                t.state = S.PREPARE_ABORT
-                ok, err = self:_persist(txn_id)
+                ok, err = self:_prepare(txn_id, t, S.PREPARE_ABORT)
             end
             if ok then ok, err = self:_finish(txn_id, commit) end
-            t.expiring = nil
             if ok then
                 expired[#expired + 1] = txn_id
                 log:warn("txn %s exceeded the %ss transaction timeout; %s",
@@ -423,6 +473,56 @@ function Coordinator:expire(timeout_s, now_ms)
         end
     end
     return expired
+end
+
+-- The topic was deleted: its partitions stop being participants, and offsets
+-- for it are no longer worth committing. Left in place they would be applied to
+-- a new topic of the same name.
+function Coordinator:forget_topic(topic)
+    assert(type(topic) == "string", "topic must be a string")
+    local first_err
+    for txn_id, t in pairs(self.txns) do
+        local changed = false
+        for key, p in pairs(t.participants) do
+            if p.topic == topic then t.participants[key] = nil; changed = true end
+        end
+        local kept = {}
+        for _, o in ipairs(t.pending_offsets) do
+            if o.topic ~= topic then kept[#kept + 1] = o else changed = true end
+        end
+        t.pending_offsets = kept
+        if changed and in_flight(t) then
+            local ok, err = self:_persist(txn_id)
+            if not ok then first_err = first_err or err end
+        end
+    end
+
+    local prefix = topic .. "\0"
+    for key in pairs(self.remote) do
+        if key:sub(1, #prefix) == prefix then self.remote[key] = nil end
+    end
+
+    local ok, err = self.aborts:forget_topic(topic)
+    if not ok then first_err = first_err or err end
+    if first_err then return nil, first_err end
+    return true
+end
+
+-- Drops finished transactions whose producer has expired. Without this every
+-- transactional name ever used stays in memory and in __transaction_state.
+function Coordinator:forget_expired()
+    local ps = self.broker.producer_state
+    for txn_id, t in pairs(self.txns) do
+        if not in_flight(t) and not ps:pid_for(txn_id) then
+            self.txns[txn_id] = nil
+            local ok, err = self:_persist(txn_id)
+            if not ok then
+                self.txns[txn_id] = t
+                return nil, err
+            end
+        end
+    end
+    return true
 end
 
 function Coordinator:current(txn_id) return self.txns[txn_id] end
@@ -493,6 +593,10 @@ function Coordinator:_load_txns()
     local loaded_at = self.now_ms()
     for _, part in ipairs(self.topic.partitions) do
         local serr = part:scan(function(_offset, m)
+            if #m.value == 0 then
+                self.txns[m.key] = nil
+                return
+            end
             local ok, decoded = pcall(decode_txn, m.value)
             if ok then
                 decoded.started_at = loaded_at

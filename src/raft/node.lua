@@ -53,11 +53,19 @@ function Node.new(opts)
         now             = opts.now or socket.gettime,
         random          = opts.random or math.random,
         election_deadline = 0,
+        unsaved           = false,
     }, Node)
 
     if state.snapshot and self.restore_fn then
         self.restore_fn(state.snapshot)
     end
+    -- The snapshot is older than what was applied before the restart. Replay
+    -- up to the recorded commit index now: waiting for a leader to repeat it
+    -- would leave the applied state rolled back, for as long as there is no
+    -- quorum, on a broker that is already serving clients.
+    self.commit_index = math.max(state.base_index,
+        math.min(state.commit_index or 0, self:last_index()))
+    self:apply_committed()
     self:reset_election_timer()
     return self
 end
@@ -117,6 +125,9 @@ end
 
 function Node:persist()
     local ok, err = self.store:save(self.state)
+    -- After a failure memory and disk disagree. The next append must write
+    -- again before it is acknowledged, even if it brings nothing new.
+    self.unsaved = not ok
     if not ok then
         return nil, string.format("persist raft state: %s", tostring(err))
     end
@@ -246,6 +257,13 @@ function Node:advance_commit()
 end
 
 function Node:apply_committed()
+    if self.last_applied < self.commit_index
+       and (self.state.commit_index or 0) < self.commit_index then
+        -- Recorded before applying, so a restart replays at least this far.
+        self.state.commit_index = self.commit_index
+        local ok, err = self:persist()
+        if not ok then log:warn("commit index not recorded: %s", tostring(err)) end
+    end
     while self.last_applied < self.commit_index do
         local next_index = self.last_applied + 1
         local entry = self:entry_at(next_index)
@@ -383,27 +401,39 @@ function Node:handle_append(args)
         if not ok then return nil, err end
     end
 
-    if args.prev_log_index < self.state.base_index then
-        return { term = self.state.current_term, success = false, need_snapshot = true }
+    local prev_index, prev_term = args.prev_log_index, args.prev_log_term
+    local entries = args.entries
+    local vouched = prev_index + #entries
+    if prev_index < self.state.base_index then
+        -- This node compacted further than the leader thinks it got (a lost
+        -- reply is enough). Everything up to base_index is committed, so the
+        -- leader holds the same entries: skip them. Asking for a snapshot
+        -- instead loops forever when the leader's own snapshot is older.
+        if vouched <= self.state.base_index then
+            return { term = self.state.current_term, success = true, match_index = vouched }
+        end
+        local covered = self.state.base_index - prev_index
+        prev_index, prev_term = self.state.base_index, entries[covered].term
+        entries = table.move(entries, covered + 1, #entries, 1, {})
     end
-    if args.prev_log_index > self:last_index() then
+    if prev_index > self:last_index() then
         return { term = self.state.current_term, success = false,
                  match_index = self:last_index() }
     end
-    if self:term_at(args.prev_log_index) ~= args.prev_log_term then
-        if args.prev_log_index <= self.commit_index then
+    if self:term_at(prev_index) ~= prev_term then
+        if prev_index <= self.commit_index then
             return nil, "append: conflicting term at or below the commit index"
         end
-        self:truncate_from(args.prev_log_index)
+        self:truncate_from(prev_index)
         local ok, err = self:persist()
         if not ok then return nil, err end
         return { term = self.state.current_term, success = false,
-                 match_index = math.max(self.state.base_index, args.prev_log_index - 1) }
+                 match_index = math.max(self.state.base_index, prev_index - 1) }
     end
 
     local dirty = false
-    for i, raw in ipairs(args.entries) do
-        local index = args.prev_log_index + i
+    for i, raw in ipairs(entries) do
+        local index = prev_index + i
         local entry = {
             term  = raw.term,
             index = index,
@@ -424,14 +454,13 @@ function Node:handle_append(args)
         end
     end
 
-    if args.leader_commit > self.commit_index then
-        self.commit_index = math.min(args.leader_commit, self:last_index())
-    end
-
-    if dirty then
+    if dirty or self.unsaved then
         local ok, err = self:persist()
         if not ok then return nil, err end
     end
+    -- Entries past the ones this request vouched for may be leftovers of an
+    -- earlier term that the leader is about to overwrite.
+    self.commit_index = math.max(self.commit_index, math.min(args.leader_commit, vouched))
     self:apply_committed()
 
     return { term = self.state.current_term, success = true,
@@ -454,12 +483,25 @@ function Node:handle_snapshot(args)
     local before_term = self.state.current_term
     self:become_follower(args.term, args.leader_id)
 
-    if args.last_index <= self.state.base_index then
-        if self.state.current_term ~= before_term then
+    -- A snapshot at or below the commit index brings nothing new. Installing it
+    -- anyway (it may be a request that arrived late) would drop entries this
+    -- node already acknowledged and roll the applied state back.
+    if args.last_index <= self.commit_index then
+        if self.state.current_term ~= before_term or self.unsaved then
             local ok, err = self:persist()
             if not ok then return nil, err end
         end
         return { term = self.state.current_term, ok = true }
+    end
+
+    -- Restore first: once base_index moves, nothing would ever replay these
+    -- entries. A crash or a failed save in between leaves the applied state
+    -- ahead of the log, which the leader's retry repairs.
+    if self.restore_fn then
+        local rok, rerr = self.restore_fn(args.state)
+        if not rok then
+            return nil, string.format("restore snapshot: %s", tostring(rerr))
+        end
     end
 
     local prev = {
@@ -468,7 +510,11 @@ function Node:handle_snapshot(args)
         base_term  = self.state.base_term,
         snapshot   = self.state.snapshot,
     }
-    self.state.entries    = {}
+    local kept = {}
+    if self:term_at(args.last_index) == args.last_term then
+        kept = self:slice(args.last_index + 1, math.huge)
+    end
+    self.state.entries    = kept
     self.state.base_index = args.last_index
     self.state.base_term  = args.last_term
     self.state.snapshot   = args.state
@@ -482,8 +528,7 @@ function Node:handle_snapshot(args)
         return nil, err
     end
 
-    if self.restore_fn then self.restore_fn(args.state) end
-    self.commit_index = math.max(self.commit_index, args.last_index)
+    self.commit_index = args.last_index
     self.last_applied = args.last_index
     log:info("installed a controller snapshot up to index %d", args.last_index)
     return { term = self.state.current_term, ok = true }

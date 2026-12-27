@@ -50,14 +50,17 @@ function M.read_entry(index_file, idx)
     return string.unpack(">I8I4", b)
 end
 
-function M.floor_pos(index_file, n, target)
+-- Position of the last entry strictly older than `target`. An entry AT target
+-- is not a safe place to start: the index is sparse, and records before it can
+-- carry the same millisecond.
+function M.pos_before(index_file, n, target)
     local lo, hi = 0, n - 1
     local result_pos
     while lo <= hi do
         local mid = (lo + hi) // 2
         local ts, pos = M.read_entry(index_file, mid)
         if not ts then break end
-        if ts <= target then
+        if ts < target then
             result_pos = pos
             lo = mid + 1
         else

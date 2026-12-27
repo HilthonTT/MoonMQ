@@ -7,6 +7,11 @@ local log      = require("src.log.logger").get("reactor")
 local Reactor = {}
 Reactor.__index = Reactor
 
+-- Handshakes a TLS listener keeps in flight at once, overall and per address.
+-- They hold a descriptor before the owner of the listener can count them.
+local DEFAULT_MAX_HANDSHAKES        = 256
+local DEFAULT_MAX_HANDSHAKES_PER_IP = 32
+
 Reactor.SELECT_LIMIT = socket._SETSIZE or 1024
 
 function Reactor.new(opts)
@@ -239,14 +244,37 @@ function Reactor:listen(host, port, on_accept, opts)
 
     opts = opts or {}
     local tls_cfg = opts.tls
+    local max_handshakes = opts.max_handshakes or DEFAULT_MAX_HANDSHAKES
+    local max_per_ip = opts.max_handshakes_per_ip or DEFAULT_MAX_HANDSHAKES_PER_IP
+    local pending, pending_by_ip = 0, {}
+
+    local function secure(sock, ip)
+        if pending >= max_handshakes or (pending_by_ip[ip] or 0) >= max_per_ip then
+            pcall(function() sock:close() end)
+            return nil, "too many handshakes in progress"
+        end
+        pending = pending + 1
+        pending_by_ip[ip] = (pending_by_ip[ip] or 0) + 1
+        local deadline = socket.gettime() + (tls_cfg.handshake_timeout or 10)
+        local ok, secured, terr =
+            pcall(self.tls_handshake, self, sock, tls_cfg.params, deadline)
+        pending = pending - 1
+        local left = pending_by_ip[ip] - 1
+        pending_by_ip[ip] = left > 0 and left or nil
+        if not ok then
+            pcall(function() sock:close() end)
+            return nil, secured
+        end
+        return secured, terr
+    end
 
     self.listeners[listener] = on_accept
 
     self:spawn(function()
-        while self.running do
+        while self.running and self.listeners[listener] do
             local client, aerr = self:accept(listener)
             if not client then
-                if not self.running then break end
+                if not self.running or not self.listeners[listener] then break end
                 log:error("accept: %s", aerr)
                 self:sleep(0.1)
             elseif not self:can_watch(client) then
@@ -271,10 +299,7 @@ function Reactor:listen(host, port, on_accept, opts)
                             pcall(function() sock:close() end)
                             return
                         end
-                        local deadline = socket.gettime()
-                            + (tls_cfg.handshake_timeout or 10)
-                        local secured, terr =
-                            self:tls_handshake(sock, tls_cfg.params, deadline)
+                        local secured, terr = secure(sock, ip)
                         if not secured then
                             metrics.inc("moonmq_tls_handshake_failures_total")
                             log:warn("TLS handshake with %s failed: %s",
@@ -293,6 +318,18 @@ function Reactor:listen(host, port, on_accept, opts)
     end)
 
     return listener
+end
+
+-- Stop accepting on every listener while the loop keeps serving the
+-- connections that are already open.
+function Reactor:close_listeners()
+    local open = {}
+    for listener in pairs(self.listeners) do open[#open + 1] = listener end
+    self.listeners = {}
+    for _, listener in ipairs(open) do
+        pcall(function() listener:close() end)
+        self:release(listener)
+    end
 end
 
 function Reactor:run()
@@ -315,8 +352,14 @@ function Reactor:run()
         end
 
         for i = 1, #fired do
-            self.timer_waiters[fired[i]] = nil
-            safe_resume(fired[i], "timeout")
+            -- An earlier resume in this pass may have woken this coroutine
+            -- (release) or let it sleep again; only a timer that is still
+            -- registered and due belongs to it now.
+            local wake_at = self.timer_waiters[fired[i]]
+            if wake_at and wake_at <= now then
+                self.timer_waiters[fired[i]] = nil
+                safe_resume(fired[i], "timeout")
+            end
         end
 
         local soonest = math.huge

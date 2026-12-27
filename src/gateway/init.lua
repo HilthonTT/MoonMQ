@@ -1,10 +1,10 @@
 -- HTTP gateway: bearer-token-guarded REST in front of a broker.
-local json    = require("dkjson")
 local Reactor = require("src.net.reactor")
 local ct      = require("src.core.ct")
 local Pool    = require("src.gateway.pool")
 local http    = require("src.gateway.http")
 local routes  = require("src.gateway.routes")
+local log     = require("src.log.logger").get("gateway")
 
 local Gateway = {}
 Gateway.__index = Gateway
@@ -43,7 +43,14 @@ function Gateway.new(opts)
     }, Gateway)
 end
 
+-- The one route that needs no token: a probe that needs a credential fails for
+-- the wrong reasons, and this one says nothing about the broker.
+local function is_liveness(req)
+    return req.method == "GET" and req.path:match("^[^?]*") == "/healthz"
+end
+
 function Gateway:_dispatch(req)
+    if is_liveness(req) then return routes.route(req, self.pool) end
     if not Gateway.authorized(req, self.token) then
         return http.error(401, "missing or invalid bearer token")
     end
@@ -51,22 +58,33 @@ function Gateway:_dispatch(req)
 end
 
 function Gateway:_handle(sock, peer)
-    local req, rerr = http.read_request(self.reactor, sock)
-    if not req then
-        pcall(function() sock:close() end)
-        return
-    end
-
-    local ok, status, ctype, body = pcall(self._dispatch, self, req)
+    local unread = true
+    local ok, status, ctype, body = xpcall(function()
+        local req, rerr, rstatus = http.read_head(self.reactor, sock)
+        -- The token is checked before the body is read, so a peer without it
+        -- cannot make the gateway buffer one.
+        if req and (is_liveness(req) or Gateway.authorized(req, self.token)) then
+            req, rerr, rstatus = http.read_body(self.reactor, sock, req)
+            unread = req == nil
+        end
+        if not req then
+            if not rstatus then return nil end
+            return http.error(rstatus, rerr)
+        end
+        return self:_dispatch(req)
+    end, debug.traceback)
     if not ok then
-        status, ctype, body = 500, "application/json",
-            json.encode({ error = "handler crashed: " .. tostring(status) }) .. "\n"
+        log:error("request from %s failed: %s", tostring(peer), tostring(status))
+        status, ctype, body = http.error(500, "internal error")
     end
 
     pcall(function()
-        http.write_response(self.reactor, sock, status, ctype, body)
-        sock:close()
+        if status and http.write_response(self.reactor, sock, status, ctype, body)
+            and unread then
+            http.linger(self.reactor, sock)
+        end
     end)
+    pcall(function() sock:close() end)
 end
 
 function Gateway:_accept(sock, peer)
@@ -79,7 +97,7 @@ function Gateway:_accept(sock, peer)
     self.connections = self.connections - 1
     if not ok then
         pcall(function() sock:close() end)
-        io.stderr:write("[gateway] connection error: " .. tostring(err) .. "\n")
+        log:error("connection from %s failed: %s", tostring(peer), tostring(err))
     end
 end
 

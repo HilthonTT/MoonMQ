@@ -67,6 +67,7 @@ function M.create_topic(server, conn, correl, payload)
 end
 
 function M.list_topics(server, conn, correl, _payload)
+    if not charge(server, conn, correl, nil, quota_m.DIM_REQUESTS, 1) then return end
     local all = server.broker:list_topics()
 
     if conn.principal then
@@ -149,6 +150,7 @@ function M.delete_topic(server, conn, correl, payload)
 
     if not authorize(conn, correl, acl_m.RES_TOPIC, c.name,
                      acl_m.OP_DELETE) then return end
+    if not charge(server, conn, correl, c.name, quota_m.DIM_REQUESTS, 1) then return end
 
     if server.broker.is_internal(c.name) then
         return fail(conn, correl, proto.ERR_TOPIC_FORBIDDEN,
@@ -195,6 +197,7 @@ function M.alter_topic_config(server, conn, correl, payload)
 
     if not authorize(conn, correl, acl_m.RES_TOPIC, c.name,
                      acl_m.OP_ALTER) then return end
+    if not charge(server, conn, correl, c.name, quota_m.DIM_REQUESTS, 1) then return end
 
     if server.broker.is_internal(c.name) then
         return fail(conn, correl, proto.ERR_TOPIC_FORBIDDEN,

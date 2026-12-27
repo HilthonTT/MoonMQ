@@ -8,8 +8,15 @@ local scram = require("src.security.scram")
 local pbkdf2 = require("src.core.pbkdf2")
 local rng = require("src.core.rng")
 local tls_m = require("src.io.tls")
+local Reactor = require("src.net.reactor")
 
 local DEFAULT_TIMEOUT = 30
+local MAX_FRAME       = 16 * 1024 * 1024
+
+local MECHANISMS = {
+    plain = "plain", external = "external",
+    scram = "scram", ["scram-sha-256"] = "scram",
+}
 
 local CODEC_BY_NAME = {
     none   = msg_m.CODEC_NONE,
@@ -28,9 +35,51 @@ local function split_address(address)
     return host, tonumber(port)
 end
 
+-- A reactor client connects without blocking the loop. LuaSocket tries only the
+-- first address of a name in non-blocking mode, so walk them here.
+local function dial_on_reactor(reactor, host, port, deadline)
+    local addresses, derr = socket.dns.getaddrinfo(host)
+    if not addresses then return nil, derr end
+    local err = "no addresses"
+    for _, address in ipairs(addresses) do
+        local sock = socket.tcp()
+        sock:settimeout(0)
+        local ok
+        ok, err = sock:connect(address.addr, port)
+        if not ok and Reactor.would_block(err) then
+            if reactor:park(sock, err, "write", deadline) then
+                -- Asking again reports how the attempt ended.
+                ok, err = sock:connect(address.addr, port)
+                ok = ok or err == "already connected"
+            else
+                err = "timeout"
+            end
+        end
+        if ok then return sock end
+        sock:close()
+    end
+    return nil, err
+end
+
+local function dial(opts, host, port)
+    local timeout = opts.timeout or DEFAULT_TIMEOUT
+    if opts.reactor then
+        return dial_on_reactor(opts.reactor, host, port, socket.gettime() + timeout)
+    end
+    local sock, serr = socket.tcp()
+    if not sock then return nil, serr end
+    sock:settimeout(timeout)
+    local ok, err = sock:connect(host, port)
+    if not ok then
+        sock:close()
+        return nil, err
+    end
+    return sock
+end
+
 local function connect(opts, host, port)
     local cbind, cbind_type = nil, nil
-    local sock, cerr = socket.connect(host, port)
+    local sock, cerr = dial(opts, host, port)
     if not sock then
         return nil, string.format("connect %s:%d: %s", host, port, tostring(cerr))
     end
@@ -88,6 +137,9 @@ local function connect(opts, host, port)
                     and proto.ISOLATION_READ_COMMITTED
                     or proto.ISOLATION_READ_UNCOMMITTED,
         next_seq = {},
+        unacked = {},
+        pushed = {},
+        pushed_head = 1,
         group_id = nil,
         member_id = nil,
     }, Client)
@@ -119,12 +171,12 @@ local function connect(opts, host, port)
         c:_read_until(idc)
     end
 
-    local mechanism = tostring(opts.mechanism or "plain"):lower()
+    local mechanism = MECHANISMS[tostring(opts.mechanism or "plain"):lower()]
     if mechanism == "external" then
         local aerr = c:_auth_external(opts.username)
         if aerr then c:close(); return nil, aerr end
     elseif opts.username then
-        if mechanism == "scram" or mechanism == "scram-sha-256" then
+        if mechanism == "scram" then
             local aerr = c:_auth_scram(opts.username, opts.password or "")
             if aerr then c:close(); return nil, aerr end
         else
@@ -179,6 +231,11 @@ end
 
 function Client.new(opts)
     opts = opts or {}
+    -- Falling back to plain on a typo would put the password on the wire.
+    if not MECHANISMS[tostring(opts.mechanism or "plain"):lower()] then
+        return nil, string.format("unknown mechanism %q (plain, scram-sha-256 or external)",
+            tostring(opts.mechanism))
+    end
     local targets = {}
     if type(opts.hosts) == "table" and #opts.hosts > 0 then
         for _, address in ipairs(opts.hosts) do
@@ -206,82 +263,123 @@ function Client.new(opts)
     return nil, last_err
 end
 
-function Client:_mark_closed_on(err)
-    if err == "closed" then self.closed = true end
+-- The stream is unusable: the peer is gone, or our place in it is lost.
+function Client:_fail()
+    self.closed = true
+    pcall(function() self.sock:close() end)
 end
 
 function Client:_write(data)
     if self.closed then return nil, "closed" end
 
+    local ok, err
     if self.reactor then
-        local ok, err = self.reactor:send_all(self.sock, data, nil)
-        if not ok then self:_mark_closed_on(err) end
-        return ok, err
+        ok, err = self.reactor:send_all(self.sock, data, socket.gettime() + self.timeout)
+    else
+        ok, err = self.sock:send(data)
     end
-    local sent, err = self.sock:send(data)
-    if err then
-        self:_mark_closed_on(err)
-        return nil, err
+    if not ok then
+        -- Part of the frame may be out, so nothing can follow it.
+        self:_fail()
+        return nil, err or "send failed"
     end
-    return sent == #data, nil
+    return true, nil
 end
 
-function Client:_read_bytes(n)
+-- Reads exactly `n` bytes. What arrived before a timeout is kept for the next
+-- call, so a timeout never loses the position in the stream.
+function Client:_read_bytes(n, deadline)
     if self.closed then return nil, "closed" end
+    if self.reactor then self.sock:settimeout(0) end
 
-    if self.reactor then
-        local data, err = self.reactor:read_exact(self.sock, n, nil)
-        if not data then self:_mark_closed_on(err) end
-        return data, err
-    end
-
-    local buf = self.rx_partial or ""
-    while #buf < n do
-        local data, err, partial = self.sock:receive(n - #buf)
-        if data then
-            buf = buf .. data
-        else
-            if partial and #partial > 0 then buf = buf .. partial end
-            if #buf < n then
-                self.rx_partial = buf
-                self:_mark_closed_on(err)
+    local parts = self.rx_parts or {}
+    local have  = self.rx_have or 0
+    while have < n do
+        local data, err, partial = self.sock:receive(n - have)
+        data = data or partial
+        if data and #data > 0 then
+            parts[#parts + 1] = data
+            have = have + #data
+        end
+        if have < n and err then
+            self.rx_parts, self.rx_have = parts, have
+            -- luasec reports a blocking read that timed out as wantread.
+            if not Reactor.would_block(err) then
+                self:_fail()
                 return nil, err
+            end
+            if not self.reactor then return nil, "timeout" end
+            if socket.gettime() >= deadline
+                or not self.reactor:park(self.sock, err, "read", deadline) then
+                return nil, "timeout"
             end
         end
     end
-    self.rx_partial = nil
-    return buf, nil
+    self.rx_parts, self.rx_have = nil, nil
+    return table.concat(parts), nil
 end
 
-function Client:_read_frame()
+function Client:_read_frame(deadline)
+    deadline = deadline or (socket.gettime() + self.timeout)
     if not self.rx_frame_len then
-        local len_bytes, err = self:_read_bytes(4)
+        local len_bytes, err = self:_read_bytes(4, deadline)
         if not len_bytes then return nil, nil, nil, err end
         local frame_len = string.unpack(">I4", len_bytes)
-        if frame_len > 16 * 1024 * 1024 then
+        if frame_len > MAX_FRAME then
+            self:_fail()
             return nil, nil, nil, "frame too large from server"
         end
         self.rx_frame_len = frame_len
     end
-    local body, berr = self:_read_bytes(self.rx_frame_len)
+    local body, berr = self:_read_bytes(self.rx_frame_len, deadline)
     if not body then return nil, nil, nil, berr end
     self.rx_frame_len = nil
-    return proto.parse_frame(body)
+
+    local op, correl, payload, perr = proto.parse_frame(body)
+    if not op then
+        self:_fail()
+        return nil, nil, nil, perr
+    end
+    if op == proto.OP_ERROR and correl == uuid.ZERO then
+        -- An error that answers no request is the broker saying why it is
+        -- about to hang up.
+        self:_fail()
+        local e = proto.decode_error(payload)
+        return nil, nil, nil, "connection closed by broker: " .. (e and e.message or "?")
+    end
+    return op, correl, payload, nil
 end
 
 function Client:_read_until(target_correl)
+    -- One deadline for the whole wait: heartbeats and pushed records keep the
+    -- socket busy without bringing the reply any closer.
+    local deadline = socket.gettime() + self.timeout
     while true do
-        local op, c, payload, err = self:_read_frame()
-        if not op then return nil, nil, nil, err end
+        local op, c, payload, err = self:_read_frame(deadline)
+        if not op then
+            self.reply_lost = true
+            return nil, nil, nil, err
+        end
 
         if op == proto.OP_HEARTBEAT_REQ then
             self:_write(proto.encode_heartbeat_resp(c))
         elseif op == proto.OP_HEARTBEAT_RESP then
         elseif c == target_correl then
             return op, c, payload, nil
-        elseif c == uuid.ZERO and op == proto.OP_RECORD and self.push_handler then
-            local rec = self:_decode_record(payload)
-            if rec then self.push_handler(rec) end
+        elseif c == uuid.ZERO and op == proto.OP_RECORD then
+            if self.push_handler then
+                local rec = self:_decode_record(payload)
+                if rec then self.push_handler(rec) end
+            else
+                -- The broker has already committed past this record: keep it
+                -- for next_record, or nobody ever sees it.
+                self.pushed_tail = (self.pushed_tail or 0) + 1
+                self.pushed[self.pushed_tail] = payload
+            end
+        end
+        if socket.gettime() > deadline then
+            self.reply_lost = true
+            return nil, nil, nil, "timeout"
         end
     end
 end
@@ -382,6 +480,20 @@ function Client:_decode_record(payload)
     return proto.decode_record(payload)
 end
 
+-- An idempotent produce whose outcome is unknown still owns its sequence
+-- number: the broker answers a second use of it with the first one's ack. Only
+-- the same request may follow, or the new record would be silently dropped.
+function Client:_claim_seq(topic, frame)
+    local body = frame:sub(22)
+    local unknown = self.unacked[topic]
+    if unknown and unknown ~= body then
+        return nil, "the outcome of the previous produce to this topic is unknown; "
+            .. "retry it unchanged, or reconnect"
+    end
+    self.unacked[topic] = body
+    return true
+end
+
 function Client:produce(topic, key, value, headers)
     assert(type(topic) == "string", "topic must be a string")
     assert(type(key) == "string", "key must be a string")
@@ -397,6 +509,8 @@ function Client:produce(topic, key, value, headers)
         frame = proto.encode_produce_idempotent(
             correl, self.pid, seq_used, topic, key, value,
             self.epoch or 0, self.compression, hlist)
+        local claimed, claim_err = self:_claim_seq(topic, frame)
+        if not claimed then return nil, claim_err end
     else
         frame = proto.encode_produce(correl, topic, key, value, self.compression, hlist)
     end
@@ -406,9 +520,13 @@ function Client:produce(topic, key, value, headers)
 
     local op, _, payload, rerr = self:_read_until(correl)
     if not op then return nil, rerr end
+    if seq_used ~= nil then self.unacked[topic] = nil end
 
-    if op == proto.OP_ERROR or not payload then
+    if op == proto.OP_ERROR then
         return nil, (proto.decode_error(payload) or { message = "?" }).message
+    end
+    if op ~= proto.OP_PRODUCE_ACK or #payload < 12 then
+        return nil, string.format("expected PRODUCE_ACK, got 0x%02x", op)
     end
     local partition, offset = string.unpack(">I4I8", payload)
     if seq_used ~= nil then
@@ -444,12 +562,17 @@ function Client:produce_batch(topic, records)
     end
 
     local correl = uuid.bytes()
-    local ok, err = self:_write(
-        proto.encode_produce_batch(correl, topic, normalized, opts))
+    local frame = proto.encode_produce_batch(correl, topic, normalized, opts)
+    if base_seq ~= nil then
+        local claimed, claim_err = self:_claim_seq(topic, frame)
+        if not claimed then return nil, claim_err end
+    end
+    local ok, err = self:_write(frame)
     if not ok then return nil, err end
 
     local op, _, payload, rerr = self:_read_until(correl)
     if not op then return nil, rerr end
+    if base_seq ~= nil then self.unacked[topic] = nil end
     if op == proto.OP_ERROR or not payload then
         return nil, (proto.decode_error(payload) or { message = "?" }).message
     end
@@ -543,7 +666,18 @@ function Client:subscribe(topic, group)
     return true
 end
 
+function Client:_next_pushed()
+    local payload = self.pushed[self.pushed_head]
+    if not payload then return nil end
+    self.pushed[self.pushed_head] = nil
+    self.pushed_head = self.pushed_head + 1
+    return payload
+end
+
 function Client:next_record(timeout)
+    local queued = self:_next_pushed()
+    if queued then return self:_decode_record(queued) end
+
     local deadline = timeout and (socket.gettime() + timeout) or nil
 
     local original_timeout = self.timeout
@@ -552,7 +686,9 @@ function Client:next_record(timeout)
     end
 
     local function restore()
-        if not self.reactor then self.sock:settimeout(original_timeout) end
+        if not self.reactor and not self.closed then
+            self.sock:settimeout(original_timeout)
+        end
     end
 
     while true do
@@ -561,7 +697,7 @@ function Client:next_record(timeout)
             return nil, "timeout"
         end
 
-        local op, c, payload, err = self:_read_frame()
+        local op, c, payload, err = self:_read_frame(deadline or math.huge)
         if not op then
             if err == "timeout" then
             else
@@ -785,11 +921,12 @@ end
 
 function Client:close()
     if self.closed then return end
-    self.closed = true
+    -- A courtesy: one attempt, without waiting for a peer that is not reading.
     pcall(function()
-        self:_write(proto.encode_goodbye(uuid.bytes()))
-        self.sock:close()
+        self.sock:settimeout(0)
+        self.sock:send(proto.encode_goodbye(uuid.bytes()))
     end)
+    self:_fail()
 end
 
 

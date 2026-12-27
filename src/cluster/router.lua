@@ -29,6 +29,18 @@ function Router:forward(peer, topic_name, partition_id, msg)
     if not bytes then return nil, serr end
 
     local leo, first_or_err = peer:append(topic_name, partition_id, bytes, true)
+    if not leo and not msg:is_txn() then
+        -- Our table is behind: that broker gave the partition away and says to
+        -- whom. It stored nothing, so sending the record again is safe. One hop
+        -- only, or two outdated tables could bounce it forever. A transactional
+        -- record is enrolled on the first peer and cannot be redirected.
+        local owner = tostring(first_or_err):match("not the partition owner; owner=(.-)%s*$")
+        local next_peer = owner and owner ~= peer.id and self.peers[owner]
+        if next_peer then
+            peer = next_peer
+            leo, first_or_err = peer:append(topic_name, partition_id, bytes, true)
+        end
+    end
     if not leo then
         return nil, string.format("forward to %s failed: %s", peer.id, first_or_err)
     end

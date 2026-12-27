@@ -14,6 +14,7 @@ local charge    = common.charge
 local M = {}
 
 function M.list_groups(server, conn, correl, _payload)
+    if not charge(server, conn, correl, nil, quota_m.DIM_REQUESTS, 1) then return end
     local groups = server.coordinator:list()
 
     if conn.principal then
@@ -51,6 +52,7 @@ function M.delete_group(server, conn, correl, payload)
 
     if not authorize(conn, correl, acl_m.RES_GROUP, c.group_id,
                      acl_m.OP_DELETE) then return end
+    if not charge(server, conn, correl, nil, quota_m.DIM_REQUESTS, 1) then return end
 
     local n, derr, not_empty = server.coordinator:delete(c.group_id)
     if not n then

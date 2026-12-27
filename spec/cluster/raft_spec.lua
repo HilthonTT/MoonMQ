@@ -308,7 +308,7 @@ describe("raft snapshots", function()
         assert.are.equal("b2", owners()["orders/4"])
     end)
 
-    it("asks for a snapshot when the leader has compacted past the follower", function()
+    it("confirms a position inside the prefix it already compacted", function()
         local follower = make_node("b2", { "b1", "b2" })
         follower.state.base_index = 5
         follower.state.base_term  = 2
@@ -317,8 +317,8 @@ describe("raft snapshots", function()
             term = 3, leader_id = "b1", prev_log_index = 2, prev_log_term = 2,
             leader_commit = 0, entries = {},
         }))
-        assert.is_false(reply.success)
-        assert.is_true(reply.need_snapshot)
+        assert.is_true(reply.success)
+        assert.are.equal(2, reply.match_index)
     end)
 
     it("installs a snapshot and rebuilds ownership from it", function()

@@ -8,6 +8,7 @@ local txn_m      = require("src.broker.txn_coordinator")
 local dlq_m      = require("src.broker.dlq")
 local traffic_m  = require("src.metrics.traffic")
 local uuid = require("src.core.uuid")
+local metrics = require("src.metrics")
 
 local Broker = {}
 Broker.__index = Broker
@@ -193,7 +194,8 @@ function Broker:delete_topic(name)
     if Broker.is_internal(name) then
         return nil, string.format("refusing to delete internal topic '%s'", name)
     end
-    if not self.topic_manager.topics[name] then
+    local topic = self.topic_manager.topics[name]
+    if not topic then
         return nil, string.format("topic %s does not exist", name)
     end
 
@@ -205,16 +207,32 @@ function Broker:delete_topic(name)
     if not ok then return nil, err end
     self:_topic_changed("delete", name)
 
+    for _, p in ipairs(topic.partitions) do
+        metrics.delete("moonmq_partition_log_bytes",
+            { topic = name, partition = tostring(p.id) })
+        self.traffic:forget(name, p.id)
+    end
+
+    if self.dlq and self.dlq.forget_topic then
+        self.dlq:forget_topic(name)
+    end
+
+    -- Offsets restart when the name is reused, so nothing keyed by the old
+    -- log's offsets may outlive it.
+    if self.transactions then
+        local tok, terr = self.transactions:forget_topic(name)
+        if not tok then
+            return true, string.format(
+                "topic deleted, but clearing its transaction state failed: %s", terr)
+        end
+    end
+
     if self.offsets then
         local _, oerr = self.offsets:delete_topic_offsets(name)
         if oerr then
             return true, string.format(
                 "topic deleted, but clearing its committed offsets failed: %s", oerr)
         end
-    end
-
-    if self.dlq and self.dlq.forget_topic then
-        self.dlq:forget_topic(name)
     end
 
     return true, nil
@@ -379,7 +397,7 @@ end
 function Broker:expire_idle_producers(max_idle_ms, opts)
     opts = opts or {}
     local caller_active = opts.is_active
-    return self.producer_state:expire_idle(max_idle_ms, {
+    local expired, err = self.producer_state:expire_idle(max_idle_ms, {
         now_ms    = opts.now_ms,
         is_active = function(name, pid)
             if self.transactions and self.transactions:has_unresolved(name) then
@@ -388,6 +406,11 @@ function Broker:expire_idle_producers(max_idle_ms, opts)
             return caller_active ~= nil and caller_active(name, pid) or false
         end,
     })
+    if not err and self.transactions then
+        local fok, ferr = self.transactions:forget_expired()
+        if not fok then return expired, ferr end
+    end
+    return expired, err
 end
 
 function Broker:serves_partition(topic_name, partition_id)

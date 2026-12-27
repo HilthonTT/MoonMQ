@@ -66,9 +66,18 @@ function Parser:expect_string(what)
     return self:fail(string.format("expected %s (a quoted string)", what or "a value"))
 end
 
-function Parser:expect_number(what)
+local MAX_U32 = 0xFFFFFFFF
+
+-- A run of digits too long for an integer lexes as a float, and the wire
+-- fields are fixed width: refuse here, with a position, rather than fail while
+-- encoding the frame.
+function Parser:expect_number(what, min, max)
     local tok = self:peek()
     if tok and tok.kind == "number" then
+        min, max = min or 0, max or MAX_U32
+        if math.type(tok.value) ~= "integer" or tok.value < min or tok.value > max then
+            return self:fail(string.format("%s must be in %d..%d", what or "number", min, max))
+        end
         self:next()
         return tok.value
     end
@@ -102,7 +111,7 @@ function Parser:parse_connect()
             local v, e = self:expect_string("a host"); if not v then return nil, e end
             node.host = v
         elseif self:accept_kw("port") then
-            local v, e = self:expect_number("a port"); if not v then return nil, e end
+            local v, e = self:expect_number("a port", 1, 65535); if not v then return nil, e end
             node.port = v
         elseif self:accept_kw("user") then
             local v, e = self:expect_string("a username"); if not v then return nil, e end
@@ -124,7 +133,7 @@ function Parser:parse_create()
         if not name then return nil, e end
         local node = { type = "create_topic", name = name, partitions = 1 }
         if self:accept_kw("partitions") then
-            local p, pe = self:expect_number("a partition count")
+            local p, pe = self:expect_number("a partition count", 1)
             if not p then return nil, pe end
             node.partitions = p
         end
@@ -200,7 +209,7 @@ function Parser:parse_alter()
     if not name then return nil, e end
 
     if self:accept_kw("partitions") then
-        local n, ne = self:expect_number("a partition count")
+        local n, ne = self:expect_number("a partition count", 1)
         if not n then return nil, ne end
         return { type = "alter_partitions", name = name, partitions = n }
     end
@@ -300,11 +309,11 @@ function Parser:parse_commit()
     if not self:accept_kw("partition") then
         return self:fail("expected PARTITION <n>")
     end
-    local part, pe = self:expect_number("a partition"); if not part then return nil, pe end
+    local part, pe = self:expect_number("a partition", 0); if not part then return nil, pe end
     if not self:accept_kw("offset") then
         return self:fail("expected OFFSET <n>")
     end
-    local off, oe = self:expect_number("an offset"); if not off then return nil, oe end
+    local off, oe = self:expect_number("an offset", 0, math.maxinteger); if not off then return nil, oe end
     return { type = "commit", topic = topic, partition = part, offset = off }
 end
 

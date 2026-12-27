@@ -28,6 +28,11 @@ Connection.REASON_PENDING_SEND_TOO_LARGE = "pending_send_too_large"
 Connection.REASON_BAD_STATE = "bad_state_for_op"
 Connection.REASON_BAD_PROTOCOL = "bad_protocol"
 Connection.REASON_SERVER_SHUTDOWN = "server_shutdown"
+Connection.REASON_SUBSCRIPTION_FAILED = "subscription_failed"
+
+-- Handshake and login frames are small. Peers that have not logged in do not
+-- get to make the broker buffer max_frame bytes each.
+Connection.PRE_AUTH_MAX_FRAME = 64 * 1024
 
 function Connection.new(server, sock, peer, ip)
     assert(type(peer) == "string", "peer must be a string")
@@ -251,6 +256,10 @@ function Connection:run_sender()
             stop_timer()
             if ok then
                 self.pending_bytes = self.pending_bytes - #frame
+                if self.state ~= Connection.STATE_CLOSED then
+                    metrics.set("moonmq_pending_bytes", self.pending_bytes,
+                        { conn = self.id_short })
+                end
                 self.bytes_sent = self.bytes_sent + #frame
                 self.frames_sent = self.frames_sent + 1
                 self.send_flushed = self.send_flushed + 1
@@ -283,14 +292,16 @@ function Connection:run_reader()
     self.reader_co = coroutine.running()
     while self.state ~= Connection.STATE_CLOSED do
         local deadline
+        local max_frame = self.server.max_frame
         if self.state == Connection.STATE_AUTHENTICATED then
             deadline = socket.gettime() + self.server.idle_deadline
         else
             deadline = socket.gettime() + self.server.pre_auth_read_deadline
+            max_frame = math.min(max_frame, Connection.PRE_AUTH_MAX_FRAME)
         end
 
         local body, ferr = framer.read_frame(
-            self.server.reactor, self.sock, self.server.max_frame, deadline)
+            self.server.reactor, self.sock, max_frame, deadline)
 
         if not body then
             if ferr and ferr:find("exceeds max", 1, true) then

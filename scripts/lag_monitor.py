@@ -14,7 +14,7 @@ The lag-relevant series MoonMQ emits today are per-topic counters:
     moonmq_fetch_records_total{topic="..."}        records delivered to consumers
     moonmq_partition_log_bytes{topic,partition}    partition log-end position (bytes)
 
-MoonMQ keeps consumer-group offsets in-process (see src/consumer.lua) and does not
+MoonMQ keeps consumer-group offsets in-process (see src/broker/consumer.lua) and does not
 surface them over HTTP, so a true per-group committed-offset lag is not available.
 This monitor therefore computes the broker-side *backlog*:
 
@@ -93,17 +93,18 @@ class MoonMQLagMonitor:
         def bucket(topic):
             return topics.setdefault(topic, {"produced": 0.0, "fetched": 0.0})
 
+        # Match on the sample name: the parser strips "_total" from the family
+        # name of a counter.
+        fields = {
+            "moonmq_produce_records_total": "produced",
+            "moonmq_fetch_records_total": "fetched",
+        }
         for family in text_string_to_metric_families(response.text):
-            if family.name == "moonmq_produce_records_total":
-                for sample in family.samples:
-                    topic = sample.labels.get("topic")
-                    if topic is not None:
-                        bucket(topic)["produced"] = sample.value
-            elif family.name == "moonmq_fetch_records_total":
-                for sample in family.samples:
-                    topic = sample.labels.get("topic")
-                    if topic is not None:
-                        bucket(topic)["fetched"] = sample.value
+            for sample in family.samples:
+                field = fields.get(sample.name)
+                topic = sample.labels.get("topic")
+                if field is not None and topic is not None:
+                    bucket(topic)[field] = sample.value
 
         return topics
 
@@ -121,7 +122,8 @@ class MoonMQLagMonitor:
         """Run a single scrape/compute/export cycle."""
         try:
             counts = self.scrape_counts()
-        except requests.RequestException as exc:
+        except (requests.RequestException, ValueError) as exc:
+            # ValueError: the body was not Prometheus text (a proxy error page).
             self.logger.error("failed to scrape %s: %s", self.metrics_url, exc)
             return
 
@@ -184,9 +186,10 @@ class MoonMQLagMonitor:
             },
         }
         try:
-            requests.post(
+            response = requests.post(
                 self.alertmanager_url, json=[alert], timeout=self.request_timeout
             )
+            response.raise_for_status()
         except requests.RequestException as exc:
             self.logger.error("failed to send alert to %s: %s", self.alertmanager_url, exc)
 
@@ -213,7 +216,7 @@ def main():
         "--alertmanager-url",
         default=None,
         help="Alertmanager API URL for POSTing alerts, e.g. "
-        "http://alertmanager:9093/api/v1/alerts (optional)",
+        "http://alertmanager:9093/api/v2/alerts (optional)",
     )
     parser.add_argument(
         "--backlog-threshold",

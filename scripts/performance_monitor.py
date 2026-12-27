@@ -155,8 +155,11 @@ class MoonMQAdminClient:
         text = self._get(self.metrics_url).text
         sums = {}
         for family in text_string_to_metric_families(text):
-            if family.name in names:
-                sums[family.name] = sum(s.value for s in family.samples)
+            # Match on the sample name: the parser strips "_total" from the
+            # family name of a counter.
+            for sample in family.samples:
+                if sample.name in names:
+                    sums[sample.name] = sums.get(sample.name, 0.0) + sample.value
         return sums
 
 
@@ -210,7 +213,7 @@ class MoonMQPerformanceMonitor:
         """Scrape MoonMQ counters and re-export per-second rates + gauges."""
         try:
             counters = self.admin.scrape_counters(_RATE_COUNTERS.keys())
-        except requests.RequestException as exc:
+        except (requests.RequestException, ValueError) as exc:
             self.logger.error("failed to scrape %s: %s", self.admin.metrics_url, exc)
             counters = {}
 

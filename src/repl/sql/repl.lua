@@ -108,9 +108,9 @@ function M.run(opts)
         if res.ok then
             print_result(res, out)
         else
-            out(paint("dim", string.format(
-                "not connected (no broker at %s:%d). Run CONNECT ...; to connect.",
-                session.host, session.port)) .. "\n")
+            -- The reason matters: a refused login is not a missing broker.
+            out(paint("dim", tostring(res.error)
+                .. ". Run CONNECT ...; to connect.") .. "\n")
         end
     end
 

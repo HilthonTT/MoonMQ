@@ -50,14 +50,22 @@ function Consumer:subscribe(topic_name)
     local topic, err = self.broker:get_topic(topic_name)
     if not topic then return nil, err end
 
-    self.topics[topic_name] = topic
-    if not self.offsets[topic_name] then
-        self.offsets[topic_name] = {}
-    end
-
+    self:_live_topic(topic_name)
     self:_track_partitions(topic_name, topic)
 
     return true, nil
+end
+
+-- The topic as it exists now, or nil. A topic can be deleted, and recreated
+-- under the same name, while this consumer holds it: the old object's files are
+-- closed and the positions kept for it mean nothing in the new log.
+function Consumer:_live_topic(topic_name)
+    local live = self.broker.topic_manager.topics[topic_name]
+    if live ~= self.topics[topic_name] then
+        self.topics[topic_name]  = live
+        self.offsets[topic_name] = {}
+    end
+    return live
 end
 
 function Consumer:unsubscribe(topic_name)
@@ -133,18 +141,13 @@ function Consumer:poll(opts)
         end
     end
 
-    for topic_name, partition_offsets in pairs(self.offsets) do
-        local topic = self.topics[topic_name]
-        if not topic then
-            local t, err = self.broker:get_topic(topic_name)
-            if not t then
-                return nil, string.format("failed to get topic: %s", err)
-            end
-            topic = t
-            self.topics[topic_name] = t
-        end
+    for topic_name in pairs(self.offsets) do
+        local topic = self:_live_topic(topic_name)
+        -- A deleted topic has nothing to read; the others are still served.
+        if not topic then goto next_topic end
 
         self:_track_partitions(topic_name, topic)
+        local partition_offsets = self.offsets[topic_name]
 
         for partition_id, offset in pairs(partition_offsets) do
             local partition = topic.partitions[partition_id]
@@ -231,18 +234,34 @@ function Consumer:poll(opts)
                             self.offsets[topic_name][partition_id] = partition.offset
                         end
                     else
+                        -- Positions have moved past the records in hand, so
+                        -- dropping them for the error would skip them for good.
+                        -- Deliver them; the next poll hits this record again.
+                        if #records > 0 then
+                            log:warn("%s/partition-%d offset %d unreadable: %s",
+                                topic_name, partition_id, offset, tostring(read_err))
+                            return records, nil
+                        end
                         return nil, string.format("failed to read message: %s", read_err or "unknown error")
                     end
                     break
                 end
             end
         end
+        ::next_topic::
     end
 
     return records, nil
 end
 
 function Consumer:commit_offset(topic_name, partition_id, offset)
+    -- A push consumer commits after its sends drain, and the topic may be
+    -- deleted meanwhile. Recording the offset then would make consumers of a
+    -- recreated topic skip its first records.
+    local held = self.topics[topic_name]
+    if held and held ~= self.broker.topic_manager.topics[topic_name] then
+        return true, nil
+    end
     local ok, err = self.broker:commit_offset(
         self.group_id, topic_name, partition_id, offset)
     if not ok then

@@ -31,6 +31,10 @@ function Traffic:add_out(topic, partition, n)
     s.bytes_out = s.bytes_out + (n or 0)
 end
 
+function Traffic:forget(topic, partition)
+    self.map[key(topic, partition)] = nil
+end
+
 function Traffic:totals(topic, partition)
     local s = self.map[key(topic, partition)]
     if not s then return 0, 0 end

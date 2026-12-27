@@ -303,6 +303,20 @@ function SegmentedPartition:load_segments()
                            index_file, last_indexed_at))
     end
 
+    -- Verification may have cut the log below the checkpoint. Lower it before
+    -- anything is appended: once new records grow past the stale value it points
+    -- into the middle of one, and the next recovery, starting there, would
+    -- mistake good records for garbage and truncate them.
+    local last    = self.segments[#self.segments]
+    local log_end = last and (last.base_offset + last.bytes_written) or 0
+    if checkpoint > log_end then
+        local cok, cerr = self:_write_checkpoint(log_end)
+        if not cok then
+            return fail(string.format("failed to lower recovery checkpoint: %s",
+                tostring(cerr)))
+        end
+    end
+
     if clean_shutdown then
         os.remove(clean_path)
     end
@@ -370,7 +384,7 @@ function SegmentedPartition:_ensure_append_position()
     end
 
     log:error("segment %020d: physical EOF %d != tracked %d "
-        .. "(previous failed write left partial bytes); sealing and rolling",
+        .. "(previous failed write left partial bytes); trimming",
         self.active_segment.base_offset, pos, self.active_segment.bytes_written)
     -- Trim the torn bytes first. The roll seals this segment at
     -- base + bytes_written; if the garbage stayed on disk, a clean shutdown
@@ -381,6 +395,13 @@ function SegmentedPartition:_ensure_append_position()
     if not tok then
         return string.format("failed to trim torn tail before roll: %s",
             tostring(terr))
+    end
+    if self.active_segment.bytes_written == 0 then
+        -- Rolling an empty segment would reopen the same base offset, leaving two
+        -- entries for one file; retention would later drop the older entry and
+        -- unlink the live log with it. The trimmed file is already usable.
+        self.active_segment.file:seek("end")
+        return nil
     end
     local rerr = self:_roll_now()
     if rerr then return rerr end
@@ -420,6 +441,7 @@ function SegmentedPartition:append_raw(offset, bytes, timestamp)
 end
 
 function SegmentedPartition:_append_bytes(bytes, timestamp)
+    if self.closed then return nil, "partition is closed" end
     local rerr = self:_roll_if_full(#bytes)
     if rerr then return nil, rerr end
 
@@ -445,11 +467,17 @@ function SegmentedPartition:_append_bytes(bytes, timestamp)
     time_index.maybe_append(self.active_segment, timestamp,
         file_pos_in_segment, self.index_interval_bytes)
 
-    metrics.set("moonmq_partition_log_bytes", self.offset,
-        { topic = self.topic.name,
-          partition = tostring(self.id) })
+    self:_publish_size()
 
     return global_offset, nil
+end
+
+-- Bytes held on disk. The log end offset alone never shrinks, so it would hide
+-- everything retention deletes.
+function SegmentedPartition:_publish_size()
+    metrics.set("moonmq_partition_log_bytes", self.offset - self:oldest_offset(),
+        { topic = self.topic.name,
+          partition = tostring(self.id) })
 end
 
 function SegmentedPartition:write(data)
@@ -463,6 +491,10 @@ function SegmentedPartition:write(data)
 
     local ok, werr = self.active_segment.file:write(data)
     if not ok then return false, werr end
+    local fok, ferr = self.active_segment.file:flush()
+    if not fok then
+        return false, string.format("failed to flush write: %s", tostring(ferr))
+    end
 
     self.active_segment.bytes_written = self.active_segment.bytes_written + #data
     self.offset = self.offset + #data
@@ -533,6 +565,7 @@ end
 
 function SegmentedPartition:read_message(offset)
     assert(type(offset) == "number", "offset must be a number")
+    if self.closed then return nil, offset, "partition is closed" end
 
     local seg = self:_segment_for_offset(offset)
     if not seg then
@@ -574,6 +607,7 @@ end
 
 function SegmentedPartition:read_raw(offset)
     assert(type(offset) == "number", "offset must be a number")
+    if self.closed then return nil, offset, "partition is closed" end
 
     local seg = self:_segment_for_offset(offset)
     if not seg then
@@ -616,12 +650,15 @@ function SegmentedPartition:truncate_to(offset)
     if offset >= self.offset then return true end
     if offset <= self:oldest_offset() then return self:reset_to(offset) end
 
+    -- Newest first: a crash part-way must leave a shorter log, not one with a
+    -- hole below segments that were meant to go.
     local kept = {}
-    for _, seg in ipairs(self.segments) do
+    for i = #self.segments, 1, -1 do
+        local seg = self.segments[i]
         if seg.base_offset >= offset then
             self:_remove_segment(seg)
         else
-            kept[#kept + 1] = seg
+            table.insert(kept, 1, seg)
         end
     end
 
@@ -660,8 +697,9 @@ end
 
 function SegmentedPartition:reset_to(offset)
     assert(type(offset) == "number", "offset must be a number")
-    for _, seg in ipairs(self.segments) do
-        self:_remove_segment(seg)
+    -- Newest first, as in truncate_to.
+    for i = #self.segments, 1, -1 do
+        self:_remove_segment(self.segments[i])
     end
     self.segments = {}
     self.active_segment = nil
@@ -700,9 +738,11 @@ function SegmentedPartition:offset_for_timestamp(ts)
             local n = time_index.count(s.index_file)
             if n > 0 then
                 local first_ts = time_index.read_entry(s.index_file, 0)
-                if first_ts and first_ts <= ts then
+                -- Strictly older: a segment that opens on `ts` itself says
+                -- nothing about records with the same timestamp before it.
+                if first_ts and first_ts < ts then
                     start_seg = s
-                    start_file_pos = time_index.floor_pos(s.index_file, n, ts) or 0
+                    start_file_pos = time_index.pos_before(s.index_file, n, ts) or 0
                     break
                 end
             end
@@ -762,9 +802,14 @@ function SegmentedPartition:clean_old_segments()
     end
 
     self.segments = kept
+    self:_publish_size()
 end
 
 function SegmentedPartition:close()
+    -- A topic whose directory could not be removed stays registered with its
+    -- partitions closed, and deleting it again closes them a second time.
+    if self.closed then return end
+    self.closed = true
     self:stop_cleaner()
 
     if self.active_segment then

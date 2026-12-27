@@ -331,15 +331,17 @@ function M.decode_topic_description(payload)
     return { name = name, num_partitions = num_partitions, config = config }, nil
 end
 
-local MAX_GROUPS_LISTED = 4096
-M.MAX_GROUPS_LISTED = MAX_GROUPS_LISTED
+-- The broker does not cap how many groups, members or offsets it reports, so
+-- these counts are bounded by what the frame can actually hold.
+local function count_fits(count, min_size, payload, pos)
+    return count * min_size <= #payload - pos + 1
+end
 
 function M.decode_group_list(payload)
     if #payload < 4 then return nil, "short group list" end
     local count, pos = string.unpack(">I4", payload, 1)
-    if count > MAX_GROUPS_LISTED then
-        return nil, string.format(
-            "too many groups (%d > %d)", count, MAX_GROUPS_LISTED)
+    if not count_fits(count, 12, payload, pos) then
+        return nil, string.format("group count %d exceeds payload", count)
     end
 
     local groups = {}
@@ -364,8 +366,8 @@ function M.decode_group_description(payload)
 
     if #payload - pos + 1 < 4 then return nil, "short group description" end
     local mcount, mp = string.unpack(">I4", payload, pos)
-    if mcount > MAX_GROUP_TOPICS then
-        return nil, string.format("too many members (%d)", mcount)
+    if not count_fits(mcount, 8, payload, mp) then
+        return nil, string.format("member count %d exceeds payload", mcount)
     end
     pos = mp
 
@@ -409,8 +411,8 @@ function M.decode_group_description(payload)
 
     if #payload - pos + 1 < 4 then return nil, "short offset count" end
     local ocount, op = string.unpack(">I4", payload, pos)
-    if ocount > MAX_PARTITIONS then
-        return nil, string.format("too many offsets (%d)", ocount)
+    if not count_fits(ocount, 16, payload, op) then
+        return nil, string.format("offset count %d exceeds payload", ocount)
     end
     pos = op
 

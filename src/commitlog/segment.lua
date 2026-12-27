@@ -164,6 +164,14 @@ function Segment:write(record)
     if not ok then
         return false, string.format("log write failed: %s", tostring(werr))
     end
+    -- file:write only fills the stdio buffer; ENOSPC surfaces at the flush, and
+    -- stdio then throws the buffer away. Advancing `position` past those bytes
+    -- would make the next append pad the file with zeros, and recovery cuts the
+    -- log at the zeros, taking every later acked record with it.
+    local fok, ferr = self.file:flush()
+    if not fok then
+        return false, string.format("log flush failed: %s", tostring(ferr))
+    end
     self.position    = self.position + #record
     self.next_offset = self.next_offset + 1
     return true, nil

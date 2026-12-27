@@ -1,5 +1,17 @@
 local M = {}
 
+-- partition.offset is not a size: it never goes down when retention deletes
+-- segments, and on the commitlog backend it counts records.
+local function disk_bytes(p)
+    local bytes = 0
+    if p.commitlog then
+        for _, seg in ipairs(p.commitlog.segments) do bytes = bytes + seg.position end
+    else
+        for _, seg in ipairs(p.segments or {}) do bytes = bytes + seg.bytes_written end
+    end
+    return bytes
+end
+
 function M.collect(broker, assignments)
     local loads = {}
     local traffic = broker.traffic
@@ -12,7 +24,7 @@ function M.collect(broker, assignments)
                     loads[#loads + 1] = {
                         topic           = name,
                         partition       = p.id,
-                        disk_bytes      = p.offset or 0,
+                        disk_bytes      = disk_bytes(p),
                         bytes_in_total  = bin,
                         bytes_out_total = bout,
                     }

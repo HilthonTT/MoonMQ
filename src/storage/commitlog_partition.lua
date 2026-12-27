@@ -43,6 +43,7 @@ function CommitLogPartition:write_message(msg)
     if self.read_only then
         return -1, "partition is read-only: this replica is not the leader"
     end
+    if self.closed then return -1, "partition is closed" end
 
     local offset, err = self.commitlog:append_message(msg)
     if err then
@@ -54,6 +55,7 @@ end
 
 function CommitLogPartition:read_message(offset)
     assert(type(offset) == "number", "offset must be a number")
+    if self.closed then return nil, offset, "partition is closed" end
 
     local msg, next_offset, err, at = self.commitlog:read_at(offset)
     if not msg then
@@ -147,9 +149,9 @@ function CommitLogPartition:tick_cleaner()
 end
 
 function CommitLogPartition:close()
-    if self.commitlog then
-        self.commitlog:close()
-    end
+    if self.closed then return end
+    self.closed = true
+    self.commitlog:close()
 end
 
 return CommitLogPartition

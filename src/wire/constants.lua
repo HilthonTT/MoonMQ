@@ -4,7 +4,7 @@ local M = {}
 
 M.PROTOCOL_VERSION = 1
 M.SERVER_NAME = "MoonMQ"
-M.SERVER_VERSION = "v0.01"
+M.SERVER_VERSION = "v" .. require("src.core.version").Version
 
 M.OP_HELLO        = 0x01
 M.OP_AUTH         = 0x02

@@ -79,7 +79,7 @@ end
 
 local function auth_external(server, conn, correl, authzid)
     local function refuse(reason)
-        if server.authenticator then server.authenticator:note_failure(conn.ip) end
+        if server.authenticator then server.authenticator:note_failure(conn.ip, authzid) end
         metrics.inc("moonmq_auth_failures_total", 1, { mechanism = "external" })
         log:warn("conn=%s EXTERNAL login refused: %s", conn.id_short, reason)
         conn:close(Connection.REASON_AUTH_FAILED, proto.ERR_AUTH_FAILED, reason)
@@ -106,7 +106,7 @@ local function auth_external(server, conn, correl, authzid)
     local principal, perr = server.authenticator:certificate_principal(names, authzid)
     if not principal then return refuse(perr) end
 
-    server.authenticator:note_success(conn.ip)
+    server.authenticator:note_success(conn.ip, principal.username)
     conn.username  = principal.username
     conn.principal = principal
     metrics.inc("moonmq_auth_success_total", 1, { mechanism = "external" })
@@ -212,7 +212,7 @@ function M.auth_scram_final(server, conn, correl, payload)
     end
 
     local function reject(reason)
-        server.authenticator:note_failure(conn.ip)
+        server.authenticator:note_failure(conn.ip, state.username)
         metrics.inc("moonmq_auth_failures_total", 1, { mechanism = "scram" })
         conn:close(Connection.REASON_AUTH_FAILED, proto.ERR_AUTH_FAILED, reason)
     end
@@ -250,7 +250,7 @@ function M.auth_scram_final(server, conn, correl, payload)
         return
     end
 
-    server.authenticator:note_success(conn.ip)
+    server.authenticator:note_success(conn.ip, state.username)
     conn.username  = state.username
     conn.principal = state.principal
     metrics.inc("moonmq_auth_success_total", 1, { mechanism = "scram" })

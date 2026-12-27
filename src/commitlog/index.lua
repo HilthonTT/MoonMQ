@@ -49,7 +49,11 @@ function Index:write_entry(offset, position)
     if not ok then
         return string.format("index write failed: %s", tostring(werr))
     end
-    self.file:flush()
+    -- `position` stays put on failure, so the next entry overwrites the torn one.
+    local fok, ferr = self.file:flush()
+    if not fok then
+        return string.format("index flush failed: %s", tostring(ferr))
+    end
 
     self.position = self.position + ENTRY_WIDTH
     return nil

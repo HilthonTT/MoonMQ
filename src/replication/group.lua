@@ -17,6 +17,8 @@ local DEFAULT_MIN_ISR         = 1
 local DEFAULT_MAX_FETCH_WAIT  = 0.5
 local DEFAULT_MAX_FETCH_BYTES = 1024 * 1024
 local TICK_S                  = 0.05
+-- JSON around the topic name in one record descriptor of a fetch response.
+local DESCRIPTOR_BYTES        = 48
 
 local Group = {}
 Group.__index = Group
@@ -125,7 +127,10 @@ function Group.new(opts)
         progress         = {},
         caught_up        = {},
         isr_pending      = nil,
+        joining          = {},
+        last_fetch       = {},
         meta_version     = 0,
+        born             = {},
     }, Group)
 
     self.node = Node.new({
@@ -222,6 +227,9 @@ function Group:ack_set()
     for _, m in ipairs(self.isr_pending or {}) do
         if not contains(set, m) then set[#set + 1] = m end
     end
+    for m in pairs(self.joining) do
+        if not contains(set, m) then set[#set + 1] = m end
+    end
     if not contains(set, self.id) then set[#set + 1] = self.id end
     return set
 end
@@ -291,8 +299,26 @@ function Group:_ensure_epochs(topic, partition, p)
     return self.cache:assign(topic, partition, self.state.epoch, p:oldest_offset())
 end
 
+-- A recreated topic starts over at offset 0. Positions followers reported in
+-- the old one would count as copies of records they have never seen.
+function Group:_forget_positions(name)
+    local prefix = name .. "\0"
+    local function clear(offsets)
+        for k in pairs(offsets) do
+            if k:sub(1, #prefix) == prefix then offsets[k] = nil end
+        end
+    end
+    for _, pr in pairs(self.progress) do clear(pr) end
+    for _, j in pairs(self.joining) do clear(j.ends) end
+    for _, f in pairs(self.last_fetch) do clear(f.ends) end
+end
+
 function Group:_topic_changed(kind, name, topic)
     self.meta_version = self.meta_version + 1
+    if kind == "create" or kind == "delete" then
+        self:_forget_positions(name)
+        self.born[name] = kind == "create" and self.meta_version or nil
+    end
     if (kind == "create" or kind == "grow") and topic then
         for _, p in ipairs(topic.partitions) do p.read_only = not self.serving end
     end
@@ -352,6 +378,7 @@ function Group:_promote()
 
     local now = self.now()
     self.progress, self.caught_up = {}, {}
+    self.joining, self.last_fetch = {}, {}
     for _, m in ipairs(self.state.isr) do self.caught_up[m] = now end
     self.promoted_at = now
     self.isr_pending = nil
@@ -368,6 +395,7 @@ function Group:_demote()
     self:_set_read_only(true)
     self.isr_pending = nil
     self.progress, self.caught_up = {}, {}
+    self.joining, self.last_fetch = {}, {}
     log:info("replica %s stepped down from leadership (epoch %d, leader now %s)",
         self.id, self.state.epoch, tostring(self.state.leader))
     if self.on_demote then
@@ -382,18 +410,29 @@ function Group:_propose_isr(isr, reason)
     local epoch = self.state.epoch
     log:info("proposing isr=%s for epoch %d (%s)", table.concat(isr, ","), epoch, reason)
     self.reactor:spawn(function()
-        local index, err = self.service:commit(Group.KIND_ISR, { epoch = epoch, isr = isr })
+        local index, err, logged =
+            self.service:commit(Group.KIND_ISR, { epoch = epoch, isr = isr })
         if not index then
             log:warn("isr change to %s not committed: %s",
                 table.concat(isr, ","), tostring(err))
+            -- The entry is still in our log and commits as soon as a majority
+            -- answers. Until that is settled a joining replica must keep
+            -- counting for acks=all, or it enters the ISR with records missing.
+            while logged and self.isr_pending == isr and self:holds_leadership()
+                  and self.state.epoch == epoch and self.node.last_applied < logged do
+                self.reactor:sleep(TICK_S)
+            end
         end
         if self.isr_pending == isr then self.isr_pending = nil end
     end)
 end
 
 function Group:_maintain_isr()
-    if self.isr_pending then return end
     local now = self.now()
+    for m, j in pairs(self.joining) do
+        if now - j.at > self.isr_lag_s then self.joining[m] = nil end
+    end
+    if self.isr_pending then return end
     local kept, dropped = {}, {}
     for _, m in ipairs(self.state.isr) do
         if m == self.id or now - (self.caught_up[m] or self.promoted_at) <= self.isr_lag_s then
@@ -410,17 +449,64 @@ function Group:_maintain_isr()
     end
 end
 
+function Group:_log_ends()
+    local ends = {}
+    self:each_partition(function(name, id, p) ends[tp_key(name, id)] = p.offset end)
+    return ends
+end
+
+-- True when `pr` covers every position in `ends`. Partitions created since
+-- `ends` was taken are not in it and do not count.
+function Group:_covers(pr, ends)
+    for k, leo in pairs(ends) do
+        if (pr[k] or -1) < leo then return false end
+    end
+    return true
+end
+
+-- Under constant load a follower is never at the log end when its fetch
+-- arrives: the leader has written more since it answered the previous one. So
+-- a follower that now holds everything there was at its previous fetch counts
+-- as caught up at that time, and only a real backlog ages it out of the ISR.
 function Group:_note_progress(member)
     local pr = self.progress[member] or {}
-    local at_end, at_hwm = true, true
-    self:each_partition(function(name, id, p)
-        local off = pr[tp_key(name, id)]
-        if not off or off < p.offset then at_end = false end
-        if not off or off < self:high_watermark(name, id) then at_hwm = false end
-    end)
-    if at_end then self.caught_up[member] = self.now() end
-    if at_hwm and not self.isr_pending and not contains(self:ack_set(), member) then
-        self.caught_up[member] = self.now()
+    local now, ends = self.now(), self:_log_ends()
+    local previous = self.last_fetch[member]
+    self.last_fetch[member] = { at = now, ends = ends }
+
+    local keeping_up = previous ~= nil and self:_covers(pr, previous.ends)
+    if self:_covers(pr, ends) then
+        self.caught_up[member] = now
+    elseif keeping_up then
+        self.caught_up[member] = math.max(self.caught_up[member] or 0, previous.at)
+    end
+
+    if contains(self.state.isr, member) or contains(self.isr_pending or {}, member) then
+        return
+    end
+
+    -- Joining takes a replica that holds every acknowledged record. While
+    -- records keep coming it may never be at the high watermark at the right
+    -- instant, so first make acks=all wait for it, then admit it once it has
+    -- everything that was acknowledged without it.
+    local joining = self.joining[member]
+    local ready
+    if joining then
+        ready = self:_covers(pr, joining.ends)
+    else
+        ready = true
+        self:each_partition(function(name, id)
+            local off = pr[tp_key(name, id)]
+            if not off or off < self:high_watermark(name, id) then ready = false end
+        end)
+        if not ready and keeping_up then
+            self.joining[member] = { at = now, ends = self:_log_ends() }
+        end
+    end
+
+    if ready and not self.isr_pending then
+        self.caught_up[member] = now
+        self.joining[member] = nil
         local isr = {}
         for _, m in ipairs(self.state.isr) do isr[#isr + 1] = m end
         isr[#isr + 1] = member
@@ -556,7 +642,8 @@ function Group:_collect(partitions, max_bytes)
                         q.t, q.p, at, self.cache:epoch_at(q.t, q.p, at), #bytes,
                     }
                     chunks[#chunks + 1] = bytes
-                    total = total + #bytes
+                    -- For tiny records the descriptor is the larger part.
+                    total = total + #bytes + #q.t + DESCRIPTOR_BYTES
                     off = next_offset
                 end
             end
@@ -574,12 +661,25 @@ function Group:handle_fetch(req)
     end
 
     local member = req.replica_id
+    -- Metadata version the follower last synced. An older follower does not
+    -- send it and is taken to be up to date.
+    local synced = type(req.digest) == "string"
+        and tonumber(req.digest:match("^%d+:(%d+):")) or math.huge
+    local stale = false
     local wanted, pr = {}, {}
     for _, q in ipairs(req.partitions) do
         if type(q) == "table" and type(q.t) == "string" and type(q.p) == "number"
            and type(q.o) == "number" then
-            wanted[#wanted + 1] = q
-            pr[tp_key(q.t, q.p)] = q.o
+            local topic = self.broker.topic_manager.topics[q.t]
+            local p = topic and topic.partitions[q.p]
+            if (self.born[q.t] or 0) > synced then
+                -- It still holds the topic this one replaced.
+                stale = true
+            else
+                wanted[#wanted + 1] = q
+                -- Past our end its log is not a copy of ours.
+                if p and q.o <= p.offset then pr[tp_key(q.t, q.p)] = q.o end
+            end
         end
     end
     self.progress[member] = pr
@@ -593,7 +693,7 @@ function Group:handle_fetch(req)
     local records, chunks, resets, errors
     while true do
         records, chunks, resets, errors = self:_collect(wanted, max_bytes)
-        if #records > 0 or #resets > 0 or #errors > 0 then break end
+        if stale or #records > 0 or #resets > 0 or #errors > 0 then break end
         if self.now() >= deadline or not self:is_leader() then break end
         self.reactor:sleep(0.005)
     end

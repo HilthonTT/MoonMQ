@@ -82,7 +82,8 @@ function M.post(reactor, opts)
     if not code then return done(nil, "malformed HTTP response") end
 
     local clen = tonumber(httpk.header(headers, "Content%-Length")) or 0
-    local text, berr = httpk.read_body(reactor, sock, leftover, clen, deadline, MAX_BODY)
+    local text, berr = httpk.read_body(reactor, sock, leftover, clen, deadline,
+        opts.max_body or MAX_BODY)
     if not text then return done(nil, tostring(berr)) end
 
     if code ~= 200 then

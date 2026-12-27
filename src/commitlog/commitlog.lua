@@ -332,14 +332,16 @@ function CommitLog:truncate_tail(offset)
     if offset >= self:newest_offset() then return nil end
     if offset <= self:oldest_offset() then return self:reset(offset) end
 
+    -- Newest first: a crash part-way must leave a shorter log, not one with a
+    -- hole below segments that were meant to go.
     local kept = {}
-    for i = 1, #self.segments do
+    for i = #self.segments, 1, -1 do
         local segment = self.segments[i]
         if segment.base_offset >= offset then
             local derr = segment:delete()
             if derr then return derr end
         else
-            kept[#kept + 1] = segment
+            table.insert(kept, 1, segment)
         end
     end
 
@@ -372,7 +374,8 @@ end
 
 function CommitLog:reset(offset)
     assert(type(offset) == "number", "offset must be a number")
-    for i = 1, #self.segments do
+    -- Newest first, as in truncate_tail.
+    for i = #self.segments, 1, -1 do
         local derr = self.segments[i]:delete()
         if derr then return derr end
     end

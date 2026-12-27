@@ -48,6 +48,12 @@ local DEFAULT_CLEANER_TICK_INTERVAL_S = 5
 local DEFAULT_PRODUCER_EXPIRY_S       = 24 * 60 * 60
 local DEFAULT_PRODUCER_EXPIRY_CHECK_INTERVAL_S = 300
 
+local SHUTDOWN_POLL_S  = 0.1
+-- Bounds on a graceful stop: how long replies already queued may take to
+-- drain, and when to stop waiting for connections altogether.
+local SHUTDOWN_FLUSH_S = 0.5
+local SHUTDOWN_LIMIT_S = 2
+
 local Server = {}
 Server.__index = Server
 
@@ -248,10 +254,26 @@ function Server:_register_conn(ip)
     return true
 end
 
+function Server:_member_moved(conn)
+    if not (conn.group_id and conn.member_id) then return false end
+    for _, other in pairs(self.connections_by_id) do
+        if other.group_id == conn.group_id and other.member_id == conn.member_id then
+            return true
+        end
+    end
+    return false
+end
+
 function Server:_unregister_conn(conn)
     if self.connections_by_id[conn.id] == nil then return end
     self.connections_by_id[conn.id] = nil
 
+    -- A member that reconnected and rejoined under the same id is live on its
+    -- new connection; the old one going away must not evict it.
+    if self:_member_moved(conn) then
+        conn.group_id  = nil
+        conn.member_id = nil
+    end
     self.coordinator:handle_disconnect(conn)
 
     if conn.in_txn and conn.producer_name and self:_writable() then
@@ -291,6 +313,12 @@ function Server:_handle(sock, peer, ip)
             self:_refuse(sock, f)
             return
         end
+    end
+
+    if self.draining then
+        self:_refuse(sock, proto.encode_error(uuid.ZERO, proto.ERR_INTERNAL,
+            "server shutting down"))
+        return
     end
 
     local reg_ok, reason = self:_register_conn(ip)
@@ -367,8 +395,9 @@ function Server:expire_transactions(now_ms)
     local names = {}
     for _, txn_id in ipairs(expired) do names[txn_id] = true end
     for _, conn in pairs(self.connections_by_id) do
-        if conn.producer_name and names[conn.producer_name] then
+        if conn.in_txn and conn.producer_name and names[conn.producer_name] then
             conn.in_txn = false
+            conn.txn_timed_out = true
         end
     end
     metrics.inc("moonmq_txn_timeouts_total", #expired)
@@ -416,9 +445,14 @@ function Server:_install_signal_handlers()
         return
     end
 
+    -- Runs in a Lua debug hook, inside whichever coroutine happens to be
+    -- running, so it may only set flags; _run_shutdown_watch does the work.
     local function on_signal(signo)
-        log:info("got signal %d, shutting down", signo)
-        self.reactor:stop()
+        if self.shutdown_signal then
+            self.reactor:stop()
+        else
+            self.shutdown_signal = signo
+        end
     end
 
     signal.signal(signal.SIGINT,  on_signal)
@@ -434,11 +468,71 @@ function Server:_install_signal_handlers()
     end
 end
 
+-- Tell every client why it is being disconnected, all at once, so the whole
+-- stop is bounded no matter how many there are or how slowly they read.
+function Server:_drain()
+    if self.draining then return end
+    self.draining = true
+    self.reactor:close_listeners()
+
+    local flush_by = socket.gettime() + SHUTDOWN_FLUSH_S
+    local stop_by  = socket.gettime() + SHUTDOWN_LIMIT_S
+    local open = {}
+    for _, conn in pairs(self.connections_by_id) do open[#open + 1] = conn end
+    local remaining = #open
+    for _, conn in ipairs(open) do
+        self.reactor:spawn(function()
+            local ok, err = pcall(function()
+                while conn.state ~= Connection.STATE_CLOSED
+                    and conn.send_flushed < conn.send_tail
+                    and socket.gettime() < flush_by do
+                    self.reactor:sleep(0.01)
+                end
+                conn:close(Connection.REASON_SERVER_SHUTDOWN,
+                    proto.ERR_INTERNAL, "server shutting down")
+            end)
+            remaining = remaining - 1
+            if not ok then
+                log:error("conn=%s close: %s", conn.id_short, tostring(err))
+            end
+        end)
+    end
+    while remaining > 0 and socket.gettime() < stop_by do
+        self.reactor:sleep(0.01)
+    end
+    log:info("closed %d client connection(s)", #open - remaining)
+end
+
+function Server:_run_shutdown_watch()
+    while self.running do
+        self.reactor:sleep(SHUTDOWN_POLL_S)
+        if self.shutdown_signal then
+            log:info("got signal %s, shutting down (send it again to stop at once)",
+                tostring(self.shutdown_signal))
+            self:stop()
+            return
+        end
+    end
+end
+
+-- A broker missing one of its listeners looks healthy to its clients and dead
+-- to its peers, so any of them failing undoes the whole startup.
+function Server:_abort_start(what, err)
+    self.running = false
+    self.broker:detach_committers()
+    self.reactor:shutdown()
+    local cok, cerr = self.broker:close()
+    if not cok then log:error("closing partitions: %s", tostring(cerr)) end
+    return nil, string.format("%s: %s", what, tostring(err))
+end
+
 function Server:start()
     local _, err = self.reactor:listen(self.host, self.port,
         function(sock, peer, ip) self:_handle(sock, peer, ip) end,
         {
             tls = self.tls,
+            max_handshakes        = self.max_connections,
+            max_handshakes_per_ip = self.max_connections_per_ip,
             pre_tls = function(_sock, _peer, ip)
                 if not (self.authenticator and self.authenticator.is_banned) then
                     return true
@@ -446,7 +540,10 @@ function Server:start()
                 return not self.authenticator:is_banned(ip)
             end,
         })
-    if err then return nil, err end
+    if err then
+        return self:_abort_start(string.format("client listener %s:%s",
+            self.host, tostring(self.port)), err)
+    end
 
     local linger      = self.group_commit_linger_s
     local max_waiters = self.group_commit_max_waiters
@@ -470,6 +567,7 @@ function Server:start()
     self.reactor:spawn(function() self:_run_group_reaper() end)
     self.reactor:spawn(function() self:_run_cleaner_tick() end)
     self.reactor:spawn(function() self:_run_tls_reload_watch() end)
+    self.reactor:spawn(function() self:_run_shutdown_watch() end)
     if self.producer_expiry_s and self.producer_expiry_s > 0 then
         self.reactor:spawn(function() self:_run_producer_expiry() end)
     end
@@ -504,7 +602,11 @@ function Server:start()
             authenticator = self.authenticator,
             tls           = self.metrics_tls,
         })
-        mh:start()
+        local mok, merr = mh:start()
+        if not mok then
+            return self:_abort_start(string.format("metrics listener %s:%s",
+                self.metrics_host, tostring(self.metrics_port)), merr)
+        end
     end
 
     if self.cluster and self.cluster.port then
@@ -521,7 +623,11 @@ function Server:start()
             raft        = self.cluster.raft,
             group_coordinator = self.coordinator,
         })
-        cs:start()
+        local cok, cerr = cs:start()
+        if not cok then
+            return self:_abort_start(string.format("cluster listener %s:%s",
+                self.cluster.host, tostring(self.cluster.port)), cerr)
+        end
 
         if self.cluster.raft_service then
             self.reactor:spawn(function()
@@ -577,7 +683,10 @@ function Server:start()
             token   = rc.token,
         })
         local rok, rerr = rs:start()
-        if not rok then return nil, rerr end
+        if not rok then
+            return self:_abort_start(string.format("replication listener %s:%s",
+                rc.replicate_host or "127.0.0.1", tostring(rc.replicate_port)), rerr)
+        end
         self.reactor:spawn(function()
             group:run(function() return self.running end)
         end)
@@ -594,7 +703,11 @@ function Server:start()
                 tls     = rc.server_tls,
                 token   = rc.token,
             })
-            rs:start()
+            local rok, rerr = rs:start()
+            if not rok then
+                return self:_abort_start(string.format("replication listener %s:%s",
+                    rc.replicate_host or "127.0.0.1", tostring(rc.replicate_port)), rerr)
+            end
         end
         if self.replicator then
             log:info("replication: leader id=%s followers=%d ack_timeout=%ss",
@@ -619,12 +732,15 @@ function Server:start()
     return true
 end
 
+-- Stop gracefully; start() then returns once the partitions are closed. Outside
+-- a coroutine nothing can wait for the clients, so the watcher does it.
 function Server:stop()
-    for _, conn in pairs(self.connections_by_id) do
-        conn:close(Connection.REASON_SERVER_SHUTDOWN,
-            proto.ERR_INTERNAL, "server shutting down")
+    if coroutine.isyieldable() then
+        self:_drain()
+        self.reactor:stop()
+    else
+        self.shutdown_signal = self.shutdown_signal or "stop"
     end
-    self.reactor:stop()
 end
 
 return Server

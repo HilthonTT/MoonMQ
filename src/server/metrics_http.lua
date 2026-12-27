@@ -13,6 +13,11 @@ M.__index = M
 local READ_DEADLINE  = 5
 local WRITE_DEADLINE = 5
 
+-- Requests served at once. This listener shares the broker's descriptor budget
+-- but not its connection cap, so without one of its own a peer could hold
+-- enough scrapes open to keep clients out.
+local MAX_CONNECTIONS = 32
+
 local INDEX_HTML = [[<!doctype html>
 <meta charset="utf-8">
 <title>moonmq</title>
@@ -34,6 +39,8 @@ function M.new(opts)
         auth          = opts.auth,
         authenticator = opts.authenticator,
         tls           = opts.tls,
+        max_connections = opts.max_connections or MAX_CONNECTIONS,
+        connections     = 0,
     }, M)
 end
 
@@ -134,8 +141,8 @@ function M:_handle(sock, peer, ip)
         if ok then
             status, ctype, body = 200, PROM_CONTENT_TYPE, rendered
         else
-            status, ctype, body = 500, "text/plain",
-                "metrics render failed: " .. tostring(rendered) .. "\n"
+            log:error("metrics render failed: %s", tostring(rendered))
+            status, ctype, body = 500, "text/plain", "internal error\n"
         end
     elseif path == "/stats" then
         if not self.server then
@@ -144,8 +151,8 @@ function M:_handle(sock, peer, ip)
         else
             local ok, snap = pcall(self.server.snapshot, self.server)
             if not ok then
-                status, ctype, body = 500, "text/plain",
-                    "snapshot failed: " .. tostring(snap) .. "\n"
+                log:error("snapshot failed: %s", tostring(snap))
+                status, ctype, body = 500, "text/plain", "internal error\n"
             else
                 local rendered = json.encode(snap, { indent = true })
                 status, ctype, body = 200,
@@ -167,9 +174,23 @@ function M:_handle(sock, peer, ip)
     end)
 end
 
+function M:_accept(sock, peer, ip)
+    if self.connections >= self.max_connections then
+        pcall(function() sock:close() end)
+        return
+    end
+    self.connections = self.connections + 1
+    local ok, err = pcall(self._handle, self, sock, peer, ip)
+    self.connections = self.connections - 1
+    if not ok then
+        log:error("metrics request from %s failed: %s", peer or "?", tostring(err))
+        pcall(function() sock:close() end)
+    end
+end
+
 function M:start()
     local _, lerr = self.reactor:listen(self.host, self.port,
-        function(sock, peer, ip) self:_handle(sock, peer, ip) end,
+        function(sock, peer, ip) self:_accept(sock, peer, ip) end,
         { tls = self.tls })
     if lerr then
         log:error("listen failed on %s:%d: %s", self.host, self.port, lerr)

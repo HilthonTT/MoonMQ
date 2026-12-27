@@ -449,10 +449,13 @@ function M.connect_handshake(sock, cfg, host, timeout)
 
     local server_name = cfg.server_name or host
     M.set_sni(wrapped, server_name)
-    wrapped:settimeout(timeout or cfg.handshake_timeout)
+    -- A blocking dohandshake only returns to check the deadline when its own
+    -- timeout fires, so that must not be the longer of the two.
+    local limit = cfg.handshake_timeout or DEFAULT_HANDSHAKE_TIMEOUT
+    wrapped:settimeout(math.min(timeout or limit, limit))
 
     local socket_m = require("socket")
-    local deadline = socket_m.gettime() + (cfg.handshake_timeout or DEFAULT_HANDSHAKE_TIMEOUT)
+    local deadline = socket_m.gettime() + limit
 
     while true do
         local ok, herr = wrapped:dohandshake()

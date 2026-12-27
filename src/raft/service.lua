@@ -237,23 +237,32 @@ function Service:run(running)
     end
 end
 
+-- Returns the log index once the entry is committed and applied here. On
+-- failure (nil, err, index): an index means the entry did reach the log, so
+-- it can still commit after this call has given up.
 function Service:commit(kind, data)
     local node = self.node
     local index, err = node:propose(kind, data)
     if not index then return nil, err end
+    local term = node:term()
 
     for _, peer_id in ipairs(node.peers) do self:_replicate(peer_id) end
 
     local deadline = socket.gettime() + self.commit_wait
     while node.last_applied < index do
         if not node:is_leader() then
-            return nil, "lost the controller role before the entry committed"
+            return nil, "lost the controller role before the entry committed", index
         end
         if socket.gettime() > deadline then
             return nil, string.format(
-                "log index %d was not committed within %ds", index, self.commit_wait)
+                "log index %d was not committed within %gs", index, self.commit_wait), index
         end
         self.reactor:sleep(0.02)
+    end
+    -- Applied, but by whom? A new leader may have put its own entry there.
+    local applied_term = node:term_at(index)
+    if applied_term and applied_term ~= term then
+        return nil, "lost the controller role before the entry committed", index
     end
     return index
 end

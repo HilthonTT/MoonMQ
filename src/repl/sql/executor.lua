@@ -407,19 +407,30 @@ local function looks_disconnected(err)
         or err:find("reset") or err:find("timeout")
 end
 
+-- The client rejects some arguments by raising. One bad statement must not
+-- take the console down with it.
+local function run(handler, session, node)
+    local ok, res = pcall(handler, session, node)
+    if ok then return res end
+    return fail((tostring(res):gsub("^[^:]+:%d+: ", "")))
+end
+
 function Session:execute(node)
     local handler = HANDLERS[node.type]
     if not handler then
         return fail("internal: no handler for '" .. tostring(node.type) .. "'")
     end
 
-    local res = handler(self, node)
+    local res = run(handler, self, node)
 
-    if res and res.ok == false and RETRYABLE[node.type]
-        and self.last_connect and looks_disconnected(res.error) then
+    if res and res.ok == false and RETRYABLE[node.type] and self.last_connect
+        and (looks_disconnected(res.error) or (self.client and self.client.closed)) then
+        -- A produce that timed out may well have been stored; sending it again
+        -- would write the record twice. The user can see the error and decide.
+        if node.type == "produce" and res.error == "timeout" then return res end
         local rc = self:connect(self.last_connect)
         if rc.ok then
-            res = handler(self, node)
+            res = run(handler, self, node)
         end
     end
 

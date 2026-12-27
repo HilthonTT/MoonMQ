@@ -2,6 +2,7 @@ local json    = require("dkjson")
 local fs_m    = require("src.io.fs")
 
 local FILE_NAME = "txn-aborts.json"
+local ENOENT    = 2
 
 local AbortIndex = {}
 AbortIndex.__index = AbortIndex
@@ -23,10 +24,16 @@ function AbortIndex.new(data_dir)
 end
 
 function AbortIndex:_load()
-    local f = io.open(self.path, "rb")
-    if not f then return nil end
-    local body = f:read("*a") or ""
+    local f, oerr, code = io.open(self.path, "rb")
+    if not f then
+        -- An index that exists but cannot be read is not an empty one: aborted
+        -- records would become visible, and the next save would erase it.
+        if code == ENOENT then return nil end
+        return tostring(oerr)
+    end
+    local body, rerr = f:read("*a")
     f:close()
+    if not body then return string.format("%s: %s", self.path, tostring(rerr)) end
     if body == "" then return nil end
 
     local parsed, _, perr = json.decode(body)
@@ -140,6 +147,22 @@ function AbortIndex:prune(topic, partition, oldest)
     if dropped == 0 then return end
     self.map[k] = (#kept > 0) and kept or nil
     self:_save()
+end
+
+-- Drops every range of a deleted topic. The ranges are offsets, and a topic
+-- recreated under the same name starts again at 0.
+function AbortIndex:forget_topic(topic)
+    assert(type(topic) == "string", "topic must be a string")
+    local prefix, dropped = topic .. "\0", {}
+    for k, list in pairs(self.map) do
+        if k:sub(1, #prefix) == prefix then dropped[k] = list end
+    end
+    if next(dropped) == nil then return true end
+    for k in pairs(dropped) do self.map[k] = nil end
+
+    local ok, err = self:_save()
+    if not ok then return nil, string.format("persist abort index: %s", tostring(err)) end
+    return true
 end
 
 function AbortIndex:entries(topic, partition)

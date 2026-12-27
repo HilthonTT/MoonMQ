@@ -12,6 +12,7 @@ local function empty_state()
         voted_for    = nil,
         base_index   = 0,
         base_term    = 0,
+        commit_index = 0,
         snapshot     = nil,
         entries      = {},
     }
@@ -62,6 +63,10 @@ function Store:_load()
     state.voted_for    = type(parsed.voted_for) == "string" and parsed.voted_for or nil
     state.base_index   = type(parsed.base_index) == "number" and parsed.base_index or 0
     state.base_term    = type(parsed.base_term) == "number" and parsed.base_term or 0
+    -- Absent in files written before it was recorded; 0 only means that the
+    -- replay waits for a leader, as it used to.
+    state.commit_index = math.type(parsed.commit_index) == "integer"
+        and parsed.commit_index or 0
     state.snapshot     = type(parsed.snapshot) == "table" and parsed.snapshot or nil
 
     for i, raw in ipairs(parsed.entries or {}) do
@@ -80,6 +85,7 @@ function Store:save(state)
         voted_for    = state.voted_for,
         base_index   = state.base_index,
         base_term    = state.base_term,
+        commit_index = state.commit_index,
         snapshot     = state.snapshot,
         entries      = state.entries,
     }, { indent = true }))

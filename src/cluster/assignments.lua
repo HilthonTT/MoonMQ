@@ -1,6 +1,7 @@
 local json    = require("dkjson")
 local fs_m    = require("src.io.fs")
 local util_m  = require("src.core.util")
+local log     = require("src.log.logger").get("assignments")
 
 local FILE_NAME      = "cluster-assignments.json"
 local MAX_PARTITIONS = 1024
@@ -33,6 +34,7 @@ function Assignments.new(data_dir, self_id)
         path    = fs_m.join_path(data_dir, FILE_NAME),
         self_id = self_id,
         map     = {},
+        handovers = {},
     }, Assignments)
 
     local lerr = self:_load()
@@ -84,6 +86,26 @@ function Assignments:owned_by_self(topic, partition)
     return self:owner(topic, partition) == self.self_id
 end
 
+-- With consensus on, this broker learns that it gave a partition away when the
+-- change is applied, inside a Raft reply handler, not when the proposer wakes
+-- up. fn runs right there, before anything can be routed to the new owner.
+-- It stays registered until the change is applied or cancelled: an entry whose
+-- proposer gave up waiting can still commit.
+function Assignments:on_handover(topic, partition, owner, fn)
+    self.handovers[key(topic, partition) .. "\0" .. owner] = fn
+end
+
+function Assignments:cancel_handover(topic, partition, owner)
+    self.handovers[key(topic, partition) .. "\0" .. owner] = nil
+end
+
+function Assignments:_run_handover(k, owner)
+    local fn = self.handovers[k .. "\0" .. owner]
+    if not fn then return end
+    local ok, err = pcall(fn)
+    if not ok then log:error("handover to %s failed: %s", owner, tostring(err)) end
+end
+
 function Assignments:set_owner(topic, partition, owner)
     local valid, verr = Assignments.validate(topic, partition, owner)
     if not valid then return nil, verr end
@@ -91,6 +113,7 @@ function Assignments:set_owner(topic, partition, owner)
     local k = key(topic, partition)
     local prev = self.map[k]
     if prev == owner then return true end
+    self:_run_handover(k, owner)
     self.map[k] = owner
 
     local ok, err = self:_save()
@@ -98,6 +121,7 @@ function Assignments:set_owner(topic, partition, owner)
         self.map[k] = prev
         return nil, string.format("persist assignments: %s", tostring(err))
     end
+    self.handovers[k .. "\0" .. owner] = nil
     return true
 end
 
@@ -111,6 +135,10 @@ function Assignments:replace(entries)
         end
     end
 
+    for k, owner in pairs(map) do
+        if self.map[k] ~= owner then self:_run_handover(k, owner) end
+    end
+
     local prev = self.map
     self.map = map
     local ok, err = self:_save()
@@ -118,6 +146,7 @@ function Assignments:replace(entries)
         self.map = prev
         return nil, string.format("persist assignments: %s", tostring(err))
     end
+    for k, owner in pairs(map) do self.handovers[k .. "\0" .. owner] = nil end
     return true
 end
 

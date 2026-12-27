@@ -313,13 +313,13 @@ describe("gateway", function()
         assert.is_false(Gateway.authorized(req("Bearer x"), ""))
     end)
 
-    it("answers 401 on every route without a valid token", function()
+    it("answers 401 on every route but /healthz without a valid token", function()
         local gw = assert(Gateway.new({ token = "s3cret", pool_opts = {} }))
-        for _, path in ipairs({ "/", "/healthz", "/topics", "/topics/t/records" }) do
+        for _, path in ipairs({ "/", "/topics", "/topics/t/records" }) do
             local status = gw:_dispatch({ method = "GET", path = path, headers = {} })
             assert.are.equal(401, status, path)
         end
-        local status = gw:_dispatch({ method = "GET", path = "/healthz",
+        local status = gw:_dispatch({ method = "GET", path = "/",
             headers = { authorization = "Bearer s3cret" } })
         assert.are.equal(200, status)
     end)

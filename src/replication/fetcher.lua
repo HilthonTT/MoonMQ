@@ -8,6 +8,8 @@ local log     = require("src.log.logger").get("replication")
 local IDLE_S                = 0.05
 local RETRY_S               = 0.25
 local MAX_TRUNCATION_ROUNDS = 16
+-- The leader stops after the record that crosses max_bytes, whatever its size.
+local MAX_RECORD_BYTES      = 64 * 1024 * 1024
 
 local LIVE_FIELDS = {
     max_segment_size = true,
@@ -52,6 +54,7 @@ function Fetcher.new(group, opts)
         digest    = nil,
         truncated = false,
         busy      = false,
+        unsynced  = {},
     }, Fetcher)
     group.fetcher = self
     return self
@@ -72,6 +75,7 @@ function Fetcher:_post(path, payload, raw)
         tls     = g.tls,
         timeout = g.rpc_timeout + (raw and self.max_wait or 0),
         raw     = raw,
+        max_body = raw and self.max_bytes + MAX_RECORD_BYTES or nil,
     })
 end
 
@@ -323,9 +327,31 @@ function Fetcher:_truncate()
     return false
 end
 
+-- Records whose fsync failed are cut off again: the next fetch reports the log
+-- end, and the leader acknowledges everything below it to producers.
+function Fetcher:_discard_unsynced()
+    for k, u in pairs(self.unsynced) do
+        if self:_partition(u.topic, u.partition) == u.log and u.log.offset > u.from then
+            local ok, err = u.log:truncate_to(u.from)
+            if ok then ok, err = self.cache:truncate_from(u.topic, u.partition, u.from) end
+            if not ok then
+                return nil, string.format("discarding unsynced records of %s/partition-%d: %s",
+                    u.topic, u.partition, tostring(err))
+            end
+        end
+        self.unsynced[k] = nil
+    end
+    return true
+end
+
 function Fetcher:_fetch()
     local g = self.group
     local epoch = self.epoch
+    local dok, derr = self:_discard_unsynced()
+    if not dok then
+        log:error("%s", tostring(derr))
+        return false
+    end
     local parts = {}
     g:each_partition(function(name, id, p)
         parts[#parts + 1] = { t = name, p = id, o = p.offset }
@@ -334,6 +360,7 @@ function Fetcher:_fetch()
     local body, err, code = self:_post("/replication/fetch", {
         replica_id = g.id,
         epoch      = epoch,
+        digest     = self.digest,
         max_wait   = self.max_wait,
         max_bytes  = self.max_bytes,
         partitions = parts,
@@ -345,9 +372,9 @@ function Fetcher:_fetch()
         return false
     end
 
-    local resp, derr = wire.decode_fetch(body)
+    local resp, werr = wire.decode_fetch(body)
     if not resp then
-        log:error("fetch response from %s: %s", tostring(self.leader), tostring(derr))
+        log:error("fetch response from %s: %s", tostring(self.leader), tostring(werr))
         return false
     end
     if not self:_current() or resp.epoch ~= epoch then return true end
@@ -387,11 +414,13 @@ function Fetcher:_apply_fetch(resp)
                        or r.epoch > self.cache:latest(r.topic, r.partition)) then
                 ok, err = self.cache:assign(r.topic, r.partition, r.epoch, r.offset)
             end
+            local from = p.offset
             if ok then
                 ok, err = p:append_raw(r.offset, r.bytes, msg.timestamp)
             end
             if ok then
-                touched[k] = p
+                touched[k] = touched[k] or
+                    { log = p, topic = r.topic, partition = r.partition, from = from }
                 applied = applied + 1
             else
                 broken[k] = true
@@ -402,19 +431,28 @@ function Fetcher:_apply_fetch(resp)
         end
     end
 
-    for _, p in pairs(touched) do
-        local sok, serr = p:request_sync()
+    local synced = true
+    for k, t in pairs(touched) do
+        local sok, serr = t.log:request_sync()
         if not sok then
             log:error("fsync after replica append on %s/partition-%d: %s",
-                p.topic and p.topic.name or "?", p.id or -1, tostring(serr))
-            self.truncated = false
+                t.topic, t.partition, tostring(serr))
+            self.unsynced[k] = t
+            synced = false
         end
     end
+    if not synced then
+        local dok, derr = self:_discard_unsynced()
+        if not dok then log:error("%s", tostring(derr)) end
+        return false
+    end
 
+    local refused = false
     for _, e in ipairs(resp.errors) do
         if e.reason == "ahead" then
             self.truncated = false
         else
+            refused = true
             log:warn("leader could not serve %s/partition-%d: %s",
                 e.topic, e.partition, e.reason)
         end
@@ -423,7 +461,9 @@ function Fetcher:_apply_fetch(resp)
     if applied > 0 then
         metrics.inc("moonmq_replication_fetched_records_total", applied)
     end
-    return next(broken) == nil
+    -- An unreadable record is answered at once, every time: without the pause
+    -- that follows a failure the two replicas would spin on it.
+    return next(broken) == nil and not (refused and applied == 0)
 end
 
 return Fetcher

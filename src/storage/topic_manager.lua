@@ -1,4 +1,5 @@
 local fs_m        = require("src.io.fs")
+local io_sync     = require("src.io.io_sync")
 local Topic     = require("src.storage.topic")
 local SegmentedPartition = require("src.storage.segmentation").SegmentedPartition
 local CommitLogPartition = require("src.storage.commitlog_partition")
@@ -75,8 +76,20 @@ function TopicManager:create_topic(name, numPartitions, opts, recovering)
     end
 
     local topicDir = fs_m.join_path(self.baseDir, name)
+    local existed  = fs_m.exists(topicDir)
     local ok, err  = fs_m.mkdir(topicDir)
     if not ok then return nil, err end
+
+    -- The next start loads whatever directories it finds, so a failed create
+    -- must not leave a config or a few partitions behind to come back as a
+    -- topic nobody was told exists. A directory that was already there is not
+    -- ours to delete.
+    local opened = {}
+    local function abandon(msg)
+        for _, p in ipairs(opened) do p:close() end
+        if not existed then fs_m.remove_all(topicDir) end
+        return nil, msg
+    end
 
     local persist = {}
     if opts then
@@ -88,22 +101,32 @@ function TopicManager:create_topic(name, numPartitions, opts, recovering)
     if next(persist) ~= nil then
         local sok, serr = topic_config.save(topicDir, persist)
         if not sok then
-            return nil, string.format(
-                "failed to persist topic config: %s", serr)
+            return abandon(string.format(
+                "failed to persist topic config: %s", serr))
         end
     end
 
     local topic = Topic.new(name)
 
-    local opened = {}
     for i = 1, numPartitions do
         local partition, pErr = factory(topic, i, topicDir, opts)
         if not partition then
-            for _, p in ipairs(opened) do p:close() end
-            return nil, string.format("failed to create partition %d: %s", i, pErr)
+            return abandon(string.format("failed to create partition %d: %s", i, pErr))
         end
         opened[#opened + 1] = partition
         topic.partitions[i] = partition
+    end
+
+    -- A partition fsyncs its own directory, but the names partition-N and
+    -- <topic> live in the parents. Without these two a power cut can drop the
+    -- whole partition along with records acked as durable.
+    if not recovering then
+        for _, dir in ipairs({ topicDir, self.baseDir }) do
+            local dok, derr = io_sync.sync_dir(dir)
+            if not dok then
+                return abandon(string.format("failed to create partition: %s", derr))
+            end
+        end
     end
 
     self.topics[name] = topic
@@ -141,18 +164,24 @@ function TopicManager:add_partitions(name, total)
     local factory = BACKENDS[backend_name]
 
     local opened = {}
+    local function abandon(msg)
+        for _, p in ipairs(opened) do p:close() end
+        for i = total, current + 1, -1 do
+            fs_m.remove_all(fs_m.join_path(topicDir, string.format("partition-%d", i)))
+        end
+        return nil, msg
+    end
     for i = current + 1, total do
         local partition, pErr = factory(topic, i, topicDir, opts)
         if not partition then
-            for j, p in ipairs(opened) do
-                p:close()
-                fs_m.remove_all(fs_m.join_path(topicDir,
-                    string.format("partition-%d", current + j)))
-            end
-            fs_m.remove_all(fs_m.join_path(topicDir, string.format("partition-%d", i)))
-            return nil, string.format("failed to create partition %d: %s", i, pErr)
+            return abandon(string.format("failed to create partition %d: %s", i, pErr))
         end
         opened[#opened + 1] = partition
+    end
+    -- Make the new directory names durable, as in create_topic.
+    local dok, derr = io_sync.sync_dir(topicDir)
+    if not dok then
+        return abandon(string.format("failed to create partition: %s", derr))
     end
 
     for j, p in ipairs(opened) do

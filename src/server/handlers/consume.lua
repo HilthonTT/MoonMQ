@@ -8,6 +8,7 @@ local acl_m      = require("src.security.acl")
 local quota_m    = require("src.security.quota")
 local log        = require("src.log.logger").get("server")
 local push_log   = require("src.log.logger").get("push")
+local headers_m  = require("src.record.headers")
 local common     = require("src.server.handlers.common")
 
 local fail             = common.fail
@@ -18,6 +19,7 @@ local authorize        = common.authorize
 local charge           = common.charge
 local meter_delivery   = common.meter_delivery
 local delivery_allowed = common.delivery_allowed
+local bad_position     = common.bad_position
 
 local M = {}
 
@@ -82,14 +84,33 @@ end
 
 local DEFAULT_MAX_FETCH_RECORDS = 1000
 
+-- The reference client refuses larger frames, and a batched reply is one frame.
+local MAX_REPLY_BYTES = 16 * 1024 * 1024
+local RECORD_OVERHEAD = 64
+
+-- How many of `records` one reply may carry. Past max_pending_bytes the
+-- connection is closed, and the same fetch would close the next one too, so
+-- the group could never get past a run of large records. Always at least one.
+local function reply_limit(server, conn, records, limit)
+    local budget = math.min(server.max_pending_bytes or MAX_REPLY_BYTES, MAX_REPLY_BYTES)
+        - (conn.pending_bytes or 0)
+    local total = RECORD_OVERHEAD
+    for i = 1, limit do
+        local r = records[i]
+        total = total + RECORD_OVERHEAD + #r.topic + #r.key + #r.value
+            + headers_m.size(r.headers) + 6 * #(r.headers or {})
+        if total > budget and i > 1 then return i - 1 end
+    end
+    return limit
+end
+
 local function subscriber_loop(server, conn)
     while conn.state ~= Connection.STATE_CLOSED do
         server.coordinator:apply_assignment(conn)
         prune_revoked(conn)
         local records, err = conn.consumer:poll({ max_records = server.push_batch })
         if err then
-            push_log:error("conn=%s poll: %s", conn.id_short, err)
-            return
+            return "poll: " .. tostring(err)
         end
         if records and #records > 0 then
             local consumer = conn.consumer
@@ -136,14 +157,26 @@ local function subscriber_loop(server, conn)
             for _, entry in ipairs(order) do
                 local cok, cerr = consumer:commit_offset(entry[1], entry[2], entry[3])
                 if not cok then
-                    push_log:error("conn=%s commit: %s", conn.id_short, cerr)
-                    return
+                    return "commit: " .. tostring(cerr)
                 end
             end
         else
             server.reactor:sleep(server.push_interval)
         end
     end
+    return nil
+end
+
+-- A push loop that stops leaves nothing for the client to notice: no reply is
+-- due, and heartbeats keep the connection alive. Close it so the client
+-- reconnects and resumes from the last committed offset.
+local function run_subscriber(server, conn)
+    local ok, err = pcall(subscriber_loop, server, conn)
+    conn.subscriber_co = nil
+    if conn.state == Connection.STATE_CLOSED or (ok and err == nil) then return end
+    push_log:error("conn=%s subscription stopped: %s", conn.id_short, tostring(err))
+    conn:close(Connection.REASON_SUBSCRIPTION_FAILED, proto.ERR_INTERNAL,
+        "subscription failed: internal broker error (details in the broker log)")
 end
 
 function M.subscribe(server, conn, correl, payload)
@@ -173,7 +206,7 @@ function M.subscribe(server, conn, correl, payload)
 
     if not conn.subscriber_co then
         conn.subscriber_co = server.reactor:spawn(function()
-            subscriber_loop(server, conn)
+            run_subscriber(server, conn)
         end)
     end
 end
@@ -216,7 +249,8 @@ function M.fetch(server, conn, correl, payload)
             internal_error(conn, "fetch", perr))
     end
     if records then
-        local limit = math.min(#records, max_records)
+        local limit = reply_limit(server, conn, records,
+            math.min(#records, max_records))
 
         for i = #records, limit + 1, -1 do
             local r = records[i]
@@ -297,14 +331,8 @@ function M.commit(server, conn, correl, payload)
     if not authorize(conn, correl, acl_m.RES_GROUP, conn.consumer.group_id,
                      acl_m.OP_READ) then return end
     if not charge(server, conn, correl, c.topic, quota_m.DIM_REQUESTS, 1) then return end
-    local topic, terr = server.broker:get_topic(c.topic)
-    if not topic then
-        return fail(conn, correl, proto.ERR_TOPIC_MISSING, terr or "topic missing")
-    end
-    if c.partition < 1 or c.partition > #topic.partitions then
-        return fail(conn, correl, proto.ERR_BAD_FRAME,
-            "partition %d out of range (1..%d)", c.partition, #topic.partitions)
-    end
+    local bad, perr = bad_position(server, c.topic, c.partition, c.offset)
+    if bad then return fail(conn, correl, bad, "%s", perr) end
     if not server.broker:serves_partition(c.topic, c.partition) then
         return fail(conn, correl, proto.ERR_BAD_PROTOCOL,
             "%s/partition-%d has moved to another broker; commit there", c.topic, c.partition)
@@ -333,14 +361,8 @@ function M.nack(server, conn, correl, payload)
     if not authorize(conn, correl, acl_m.RES_GROUP, conn.consumer.group_id,
                      acl_m.OP_READ) then return end
     if not charge(server, conn, correl, n.topic, quota_m.DIM_REQUESTS, 1) then return end
-    local topic, terr = server.broker:get_topic(n.topic)
-    if not topic then
-        return fail(conn, correl, proto.ERR_TOPIC_MISSING, terr or "topic missing")
-    end
-    if n.partition < 1 or n.partition > #topic.partitions then
-        return fail(conn, correl, proto.ERR_BAD_FRAME,
-            "partition %d out of range (1..%d)", n.partition, #topic.partitions)
-    end
+    local bad, perr = bad_position(server, n.topic, n.partition, n.offset)
+    if bad then return fail(conn, correl, bad, "%s", perr) end
     if not server.broker:serves_partition(n.topic, n.partition) then
         return fail(conn, correl, proto.ERR_BAD_PROTOCOL,
             "%s/partition-%d has moved to another broker; nack there", n.topic, n.partition)

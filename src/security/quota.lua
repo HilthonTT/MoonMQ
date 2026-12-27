@@ -209,6 +209,7 @@ end
 
 function Manager:available(principal, topic, dim, amount)
     amount = amount or 1
+    self:_maybe_sweep(self.now_fn())
 
     if principal then
         local spec = self:_spec_for("user", principal)
@@ -233,6 +234,22 @@ function Manager:available(principal, topic, dim, amount)
                 return false, retry, "topic"
             end
         end
+    end
+    return true
+end
+
+-- Charge several dimensions as one unit: either every bucket has room and all
+-- are charged, or nothing is. `amounts` is a list of { dim, amount }.
+-- Returns true, or false, retry, scope, dim.
+function Manager:check_all(principal, topic, amounts)
+    for _, a in ipairs(amounts) do
+        if a[2] > 0 then
+            local ok, retry, scope = self:available(principal, topic, a[1], a[2])
+            if not ok then return false, retry, scope, a[1] end
+        end
+    end
+    for _, a in ipairs(amounts) do
+        self:consume(principal, topic, a[1], a[2])
     end
     return true
 end

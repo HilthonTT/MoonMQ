@@ -221,19 +221,20 @@ describe("client security hardening", function()
         end)
 
         it("reads Server.MaxFetchRecords and Server.TransactionTimeout", function()
-            local opts = assert(options.from_config({}, function() return nil end))
+            local opts = assert(options.from_config({ Server = { Host = "127.0.0.1" } },
+                function() return nil end))
             assert.are.equal(1000, opts.max_fetch_records)
             assert.are.equal(900, opts.transaction_timeout_s)
 
-            opts = assert(options.from_config({ Server = {
+            opts = assert(options.from_config({ Server = { Host = "127.0.0.1",
                 MaxFetchRecords = 50, TransactionTimeout = 30 } }, function() return nil end))
             assert.are.equal(50, opts.max_fetch_records)
             assert.are.equal(30, opts.transaction_timeout_s)
 
-            local _, err = options.from_config({ Server = { MaxFetchRecords = 0 } },
+            local _, err = options.from_config({ Server = { Host = "127.0.0.1", MaxFetchRecords = 0 } },
                 function() return nil end)
             assert.is_truthy(err:find("MaxFetchRecords", 1, true))
-            _, err = options.from_config({ Server = { TransactionTimeout = -1 } },
+            _, err = options.from_config({ Server = { Host = "127.0.0.1", TransactionTimeout = -1 } },
                 function() return nil end)
             assert.is_truthy(err:find("TransactionTimeout", 1, true))
         end)

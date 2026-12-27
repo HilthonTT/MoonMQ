@@ -36,6 +36,7 @@ M.available = (lib ~= nil)
 local SNAPPY_OK              = 0
 
 local MAX_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
+M.MAX_UNCOMPRESSED_BYTES = MAX_UNCOMPRESSED_BYTES
 
 local function status_name(code)
     code = tonumber(code)

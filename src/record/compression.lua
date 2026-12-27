@@ -55,15 +55,32 @@ local function gzip_compress(data)
     return out, nil
 end
 
+local GZIP_SLICE = 4096
+
 local function gzip_decompress(data)
     local zlib = get_zlib()
     if not zlib then return nil, "gzip unavailable (lua-zlib not installed)" end
+    if data == "" then return "", nil end
+
+    -- Fed in slices so a small record that expands ~1000x is refused after a
+    -- few megabytes over the limit, not after it has taken all memory.
+    local limit  = snappy.MAX_UNCOMPRESSED_BYTES
     local stream = zlib.inflate(31)
-    local ok, out = pcall(stream, data, "finish")
-    if not ok then
-        return nil, string.format("failed to decompress with gzip: %s", out)
+    local parts, total = {}, 0
+    for pos = 1, #data, GZIP_SLICE do
+        local ok, out, eof = pcall(stream, data:sub(pos, pos + GZIP_SLICE - 1))
+        if not ok then
+            return nil, string.format("failed to decompress with gzip: %s", out)
+        end
+        total = total + #out
+        if total > limit then
+            return nil, string.format(
+                "failed to decompress with gzip: output exceeds max %d bytes", limit)
+        end
+        parts[#parts + 1] = out
+        if eof then return table.concat(parts), nil end
     end
-    return out, nil
+    return nil, "failed to decompress with gzip: truncated stream"
 end
 
 local function compress(codec_id_, data)

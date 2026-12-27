@@ -65,13 +65,17 @@ local function make_member(reactor, id, running)
         members        = members,
         client_address = "127.0.0.1:" .. (PORTS[id] + 100),
         preferred      = id == "1",
-        election_min   = 1.0,
-        election_max   = 1.6,
+        -- All three replicas share this one process, so when the machine is
+        -- busy they freeze together. A leader that was frozen for longer than
+        -- election_min rightly steps down, which here would fail the test
+        -- without any replica having died.
+        election_min   = 4.0,
+        election_max   = 6.0,
         heartbeat_s    = 0.15,
-        rpc_timeout    = 0.8,
-        commit_wait    = 5,
-        isr_lag_s      = 1.5,
-        ack_timeout    = 8,
+        rpc_timeout    = 1.5,
+        commit_wait    = 15,
+        isr_lag_s      = 5,
+        ack_timeout    = 15,
         max_fetch_wait = 0.1,
     }))
     Fetcher.new(group)
@@ -82,7 +86,7 @@ local function make_member(reactor, id, running)
     end
 
     local member = { id = id, broker = broker, group = group,
-                     reachable = true, alive = false, generation = 0 }
+                     reachable = true, alive = false, generation = 0, serving = 0 }
     local rs = ReplicaServer.new({
         reactor = reactor, broker = broker, port = PORTS[id], group = group,
     })
@@ -91,7 +95,9 @@ local function make_member(reactor, id, running)
             pcall(function() sock:close() end)
             return
         end
+        member.serving = member.serving + 1
         rs:_handle(sock)
+        member.serving = member.serving - 1
     end))
 
     function member.start()
@@ -151,7 +157,7 @@ describe("replication failover", function()
             local ok, err = pcall(function()
                 for _, m in ipairs(members) do m.start() end
 
-                assert(wait_until(function() return #leaders() == 1 end, 10),
+                assert(wait_until(function() return #leaders() == 1 end, 30),
                     "no first leader")
                 local first = leaders()[1]
                 outcome.first = first.id
@@ -163,7 +169,7 @@ describe("replication failover", function()
                         if #m.group.state.isr ~= 3 then return false end
                     end
                     return true
-                end, 10), "isr never grew to all three replicas")
+                end, 30), "isr never grew to all three replicas")
 
                 local producer = prd_m.Producer.new(first.broker, prd_m.AckMode.AckAll,
                     { replicator = first.group })
@@ -173,19 +179,28 @@ describe("replication failover", function()
                     assert(perr == nil, perr)
                 end
                 assert(first.broker:commit_offset("billing", "orders", 1, 3))
+                -- An offset commit does not wait for the followers itself, so
+                -- it only survives the failover once they have copied it.
+                for id, op in ipairs(
+                        first.broker.topic_manager.topics.__consumer_offsets.partitions) do
+                    assert(first.group:wait_for("__consumer_offsets", id, op.offset))
+                end
 
                 for _, m in ipairs(members) do
                     assert.are.same(values(first.broker, "orders"), values(m.broker, "orders"))
                 end
 
+                -- Cut the leader off, let the fetches it is already answering
+                -- finish, and write before it can notice.
                 first.reachable = false
-                reactor:sleep(0.5)
+                assert(wait_until(function() return first.serving == 0 end, 10),
+                    "a request to the isolated leader never ended")
                 local p = first.broker.topic_manager.topics.orders.partitions[1]
                 assert(p:write_message(message.Message.new("k", "unreplicated", 0)))
                 reactor:sleep(0.3)
                 first.kill()
 
-                assert(wait_until(function() return #leaders() == 1 end, 10),
+                assert(wait_until(function() return #leaders() == 1 end, 40),
                     "no leader after the first one died")
                 local second = leaders()[1]
                 outcome.second = second.id
@@ -213,7 +228,7 @@ describe("replication failover", function()
                         end
                     end
                     return true
-                end, 20), "the replicas never converged after the old leader returned")
+                end, 40), "the replicas never converged after the old leader returned")
                 outcome.final_leader = leaders()[1].id
                 outcome.old_leader_values = values(first.broker, "orders")
                 outcome.old_leader_follows = first.group.state.leader
@@ -225,7 +240,7 @@ describe("replication failover", function()
         end)
 
         reactor:spawn(function()
-            reactor:sleep(60)
+            reactor:sleep(180)
             running = false
             reactor:stop()
         end)

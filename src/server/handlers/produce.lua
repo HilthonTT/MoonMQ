@@ -5,6 +5,7 @@ local metrics   = require("src.metrics")
 local acl_m     = require("src.security.acl")
 local quota_m   = require("src.security.quota")
 local log       = require("src.log.logger").get("server")
+local txn_m     = require("src.broker.txn_coordinator")
 local common    = require("src.server.handlers.common")
 
 local fail                 = common.fail
@@ -14,12 +15,23 @@ local fail_write           = common.fail_write
 local decode               = common.decode
 local authorize            = common.authorize
 local charge               = common.charge
+local charge_append        = common.charge_append
 local charge_produce       = common.charge_produce
 local record_bytes         = common.record_bytes
 local build_stored_message = common.build_stored_message
 local txn_err_code         = common.txn_err_code
 
 local M = {}
+
+-- The broker aborted this session's transaction for running too long. Until
+-- the client ends or restarts it, what it sends still belongs to that
+-- transaction, so storing it as a plain record would publish aborted work.
+local function refuse_timed_out_txn(conn, correl)
+    if not conn.txn_timed_out then return false end
+    fail(conn, correl, proto.ERR_TRANSACTION_TIMED_OUT,
+        "the transaction timed out and was aborted; end it before producing again")
+    return true
+end
 
 function M.produce(server, conn, correl, payload)
     if conn.rate_limiter and not conn.rate_limiter:take(1) then
@@ -77,10 +89,11 @@ function M.produce_batch(server, conn, correl, payload)
     end
 
     if not authorize(conn, correl, acl_m.RES_TOPIC, b.topic, acl_m.OP_WRITE) then return end
-    if not charge_produce(server, conn, correl, b.topic, count,
-                          record_bytes(b.records)) then return end
+    if not charge(server, conn, correl, b.topic, quota_m.DIM_REQUESTS, 1) then return end
 
     if not b.idempotent then
+        if not charge_append(server, conn, correl, b.topic, count,
+                             record_bytes(b.records)) then return end
         local msgs, berr = build_batch_messages(b.records, b.codec)
         if not msgs then
             return fail(conn, correl, proto.ERR_INTERNAL, berr)
@@ -112,6 +125,7 @@ function M.produce_batch(server, conn, correl, payload)
             "idempotent batch of %d exceeds the %d-record limit; split it", count,
             proto.MAX_IDEMPOTENT_BATCH)
     end
+    if refuse_timed_out_txn(conn, correl) then return end
 
     local ps      = server.broker.producer_state
     local durable = conn.producer_name ~= nil
@@ -138,6 +152,11 @@ function M.produce_batch(server, conn, correl, payload)
             "expected base seq %d, got %d..%d (pid=%d %s)", last_seq + 1, base, last, conn.pid,
             b.topic)
     end
+
+    -- Charged only now that the append is known to be fresh, so a retry of a
+    -- batch that already landed is not billed twice.
+    if not charge_append(server, conn, correl, b.topic, count,
+                         record_bytes(b.records)) then return end
 
     local in_txn = conn.in_txn and conn.producer_name ~= nil
     local msgs, berr = build_batch_messages(b.records, b.codec,
@@ -203,13 +222,47 @@ function M.produce_batch(server, conn, correl, payload)
         perr and client_write_error(conn, "produce", perr)))
 end
 
+-- The transaction a connection has open belongs to the identity it is giving
+-- up: abort it now, or it pins the LSO until the transaction timeout. When the
+-- name stays the same, abort_orphaned_txn covers it under the new epoch.
+local function abandon_txn(server, conn, new_name)
+    local was_open = conn.in_txn and conn.producer_name ~= nil
+    conn.in_txn        = false
+    conn.txn_timed_out = nil
+    if not was_open or conn.producer_name == new_name then return end
+    local ok, err = server.broker.transactions:end_txn(
+        conn.producer_name, conn.pid, conn.epoch, false)
+    if not ok then
+        log:warn("conn=%s could not abort txn=%s before switching producer: %s",
+            conn.id_short, conn.producer_name, tostring(err))
+    end
+end
+
+-- A new session of a named producer fences the previous one, which can then no
+-- longer end the transaction it left open.
+local function abort_orphaned_txn(server, conn, name, pid, epoch)
+    local txns = server.broker.transactions
+    local t = txns and txns:current(name)
+    if not t or t.state ~= txn_m.STATES.ONGOING then return end
+    local ok, err = txns:end_txn(name, pid, epoch, false)
+    if ok then
+        log:info("conn=%s aborted the transaction a previous session of %s left open",
+            conn.id_short, name)
+    else
+        log:warn("conn=%s could not abort the open transaction of %s: %s",
+            conn.id_short, name, tostring(err))
+    end
+end
+
 function M.init_producer_id(server, conn, correl, payload)
     local req = decode(conn, correl, proto.decode_init_producer_id, payload)
     if not req then return end
+    if not charge(server, conn, correl, nil, quota_m.DIM_REQUESTS, 1) then return end
 
     local ps = server.broker.producer_state
 
     if req.producer_name == "" then
+        abandon_txn(server, conn, nil)
         local pid = ps:allocate_ephemeral()
         conn.pid           = pid
         conn.epoch         = 0
@@ -228,10 +281,12 @@ function M.init_producer_id(server, conn, correl, payload)
         return fail(conn, correl, proto.ERR_INTERNAL, "%s",
             internal_error(conn, "producer id allocation", gerr))
     end
+    abandon_txn(server, conn, req.producer_name)
     conn.pid           = pid
     conn.epoch         = epoch
     conn.producer_name = req.producer_name
     conn.seq_state     = {}
+    abort_orphaned_txn(server, conn, req.producer_name, pid, epoch)
     log:info("conn=%s producer_id=%d epoch=%d name=%s",
         conn.id_short, pid, epoch, req.producer_name)
     conn:send(proto.encode_producer_id(correl, pid, epoch))
@@ -254,6 +309,7 @@ function M.produce_idempotent(server, conn, correl, payload)
         return fail(conn, correl, proto.ERR_BAD_PROTOCOL,
             "pid mismatch: frame=%d conn=%d", p.pid, conn.pid)
     end
+    if refuse_timed_out_txn(conn, correl) then return end
 
     if not authorize(conn, correl, acl_m.RES_TOPIC, p.topic, acl_m.OP_WRITE) then return end
     if not charge(server, conn, correl, p.topic, quota_m.DIM_REQUESTS, 1) then return end
@@ -281,11 +337,8 @@ function M.produce_idempotent(server, conn, correl, payload)
             "expected seq %d, got %d (pid=%d %s)", last_seq + 1, p.seq, conn.pid, p.topic)
     end
 
-    if not charge(server, conn, correl, p.topic,
-                  quota_m.DIM_PRODUCE_RECORDS, 1) then return end
-    if not charge(server, conn, correl, p.topic,
-                  quota_m.DIM_PRODUCE_BYTES,
-                  #p.key + #p.value + headers_m.size(p.headers)) then return end
+    if not charge_append(server, conn, correl, p.topic, 1,
+                         #p.key + #p.value + headers_m.size(p.headers)) then return end
 
     local in_txn = conn.in_txn and conn.producer_name ~= nil
     local msg, berr = build_stored_message(p.codec, p.key, p.value,

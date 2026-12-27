@@ -110,6 +110,13 @@ function M:_append(topic_name, partition_id, payload, forwarded)
     if not topic then return 404, "append: " .. tostring(terr) end
     local part = topic.partitions[partition_id]
     if not part then return 404, "append: no such partition" end
+    -- A forward from a broker with an outdated table. Storing it would
+    -- acknowledge a record that no consumer is ever served. Migration copies
+    -- are not forwards: they arrive before this broker owns the partition.
+    if forwarded and not self.assignments:owned_by_self(topic_name, partition_id) then
+        return 409, "append: not the partition owner; owner="
+            .. self.assignments:owner(topic_name, partition_id)
+    end
 
     local pos, applied, first_offset = 1, 0, nil
     while pos <= #payload do

@@ -1,6 +1,7 @@
 local fs_m    = require("src.io.fs")
 
 local FILE_NAME = "topic.config"
+local ENOENT    = 2
 
 local NUMBER_KEYS = {
     "max_segment_size",
@@ -28,13 +29,19 @@ local function load(topic_dir)
     assert(type(topic_dir) == "string", "topic_dir must be a string")
 
     local path = fs_m.join_path(topic_dir, FILE_NAME)
-    local f = io.open(path, "rb")
+    local f, oerr, code = io.open(path, "rb")
     if not f then
-        return {}, nil
+        -- Only a missing file means "defaults". Guessing after any other error
+        -- could open a commitlog topic with the segmented backend.
+        if code == ENOENT then return {}, nil end
+        return nil, tostring(oerr)
     end
 
-    local body = f:read("*a") or ""
+    local body, rerr = f:read("*a")
     f:close()
+    if not body then
+        return nil, string.format("%s: %s", path, tostring(rerr))
+    end
 
     local opts = {}
     local lineno = 0

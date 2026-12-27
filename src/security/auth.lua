@@ -24,6 +24,9 @@ M.estimate_verify_seconds   = pbkdf2_m.estimate_verify_seconds
 local DEFAULT_SALT_BYTES = 16
 local DEFAULT_HASH_BYTES = 32
 
+-- Usernames come from the peer, so only this much of one is remembered.
+local MAX_TRACKED_NAME = 64
+
 local COST_CHECK_MIN_ITERATIONS = 1000
 local COST_WARN_SECONDS         = 1.0
 
@@ -353,6 +356,21 @@ function Auth:_evict_oldest(now)
         self.failures_n = self.failures_n - 1
         removed = removed + 1
     end
+    if self.failures_n > self.max_failure_entries then
+        -- Everything left is an active ban. The table still has to stay
+        -- bounded, so give up the bans that are closest to expiring.
+        local bans = {}
+        for ip, rec in pairs(self.failures) do
+            bans[#bans + 1] = { ip = ip, until_ = rec.banned_until or 0 }
+        end
+        table.sort(bans, function(a, b) return a.until_ < b.until_ end)
+        for i = 1, #bans do
+            if self.failures_n <= target then break end
+            self.failures[bans[i].ip] = nil
+            self.failures_n = self.failures_n - 1
+            removed = removed + 1
+        end
+    end
     if removed > 0 then
         log:warn("failures table full, evicted %d oldest entries", removed)
     end
@@ -369,7 +387,11 @@ function Auth:is_banned(ip)
     return false
 end
 
-function Auth:_record_failure(ip, now)
+local function tracked_name(user)
+    return type(user) == "string" and user:sub(1, MAX_TRACKED_NAME) or ""
+end
+
+function Auth:_record_failure(ip, now, user)
     local rec = self.failures[ip]
     local existed = rec ~= nil
     if not rec or (now - (rec.first_at or 0)) > self.failure_window then
@@ -379,9 +401,13 @@ function Auth:_record_failure(ip, now)
         -- banned_until and lift the lockout early.
         local banned_until = rec and rec.banned_until
         if banned_until and banned_until <= now then banned_until = nil end
-        rec = { count = 1, first_at = now, banned_until = banned_until }
+        rec = { count = 1, first_at = now, banned_until = banned_until, by_user = {} }
     else
         rec.count = rec.count + 1
+    end
+    if rec.count <= self.max_failures then
+        local name = tracked_name(user)
+        rec.by_user[name] = (rec.by_user[name] or 0) + 1
     end
     if rec.count >= self.max_failures then
         rec.banned_until = now + self.ban_duration
@@ -414,16 +440,26 @@ function Auth:_cred_digest(user, pass)
     return sha2.hmac(sha2.sha256, self.cred_key, (user or "") .. "\0" .. (pass or ""))
 end
 
-function Auth:note_success(ip)
+-- A login forgives only that user's own earlier failures, and never an active
+-- ban. Forgiving everything would let anyone with one valid account guess at
+-- the others forever by logging in as themselves between attempts.
+function Auth:note_success(ip, user)
     ip = ip or "?"
-    if self.failures[ip] ~= nil then
+    local rec = self.failures[ip]
+    if rec == nil or self:is_banned(ip) then return end
+    local name = tracked_name(user)
+    rec.count = rec.count - (rec.by_user[name] or 0)
+    rec.by_user[name] = nil
+    if rec.count <= 0 then
         self.failures[ip] = nil
         self.failures_n = self.failures_n - 1
     end
 end
 
-function Auth:note_failure(ip)
-    self:_record_failure(ip or "?", socket.gettime())
+function Auth:note_failure(ip, user)
+    local now = socket.gettime()
+    self:_maybe_sweep(now)
+    self:_record_failure(ip or "?", now, user)
 end
 
 function Auth:principal(username)
@@ -447,7 +483,7 @@ function Auth:verify(user, pass, ip)
     local digest = self:_cred_digest(user, pass)
     if record and self.cred_cache[user]
        and compare_secure(digest, self.cred_cache[user]) then
-        self:note_success(ip)
+        self:note_success(ip, user)
         return true, nil, principal_of(record)
     end
 
@@ -472,13 +508,21 @@ function Auth:verify(user, pass, ip)
         return false, "users were reloaded during login, retry"
     end
 
+    -- Other attempts from this address may have tripped the lockout while this
+    -- derivation was yielding. Without this, guesses sent in parallel all count
+    -- as having started before the ban.
+    banned, remaining = self:is_banned(ip)
+    if banned then
+        return false, string.format("ip banned for %d more seconds", remaining)
+    end
+
     if has_password and pass_ok then
         self.cred_cache[user] = digest
-        self:note_success(ip)
+        self:note_success(ip, user)
         return true, nil, principal_of(record)
     end
 
-    self:_record_failure(ip, now)
+    self:_record_failure(ip, now, user)
     return false, "invalid credentials"
 end
 

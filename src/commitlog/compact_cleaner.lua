@@ -1,5 +1,6 @@
 local segment_m = require("src.commitlog.segment")
 local message_m = require("src.record.message")
+local compression = require("src.record.compression")
 
 local Segment = segment_m.Segment
 
@@ -10,6 +11,17 @@ function CompactCleaner.new()
     return setmetatable({
         m = {},
     }, CompactCleaner)
+end
+
+-- An empty value deletes its key. A producer with compression on sends that
+-- empty value as a ~20-byte stream, so the stored length alone misses it.
+local MAX_COMPRESSED_EMPTY = 32
+
+local function is_tombstone(msg)
+    if #msg.value == 0 then return true end
+    return msg:codec() ~= message_m.CODEC_NONE
+        and #msg.value <= MAX_COMPRESSED_EMPTY
+        and compression.decompress(msg:codec(), msg.value) == ""
 end
 
 function CompactCleaner:clean(segments)
@@ -44,7 +56,7 @@ function CompactCleaner:clean(segments)
         seg:each(function(offset, msg)
             if write_err then return end
             local keep = msg:is_control()
-                or (self.m[msg.key] <= offset and #msg.value > 0)
+                or (self.m[msg.key] <= offset and not is_tombstone(msg))
             if keep then
                 local record, serr = message_m.serialize_message(msg)
                 if not record then
