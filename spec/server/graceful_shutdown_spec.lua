@@ -72,9 +72,9 @@ describe("graceful shutdown", function()
     end)
 
     it("stops at once on a second signal", function()
-        local t0
+        local raw, t0 -- raw is kept: a collected socket closes itself
         serve(function(server, port)
-            socket.connect("127.0.0.1", port)
+            raw = assert(socket.connect("127.0.0.1", port))
             server.reactor:sleep(0.1)
             local _, conn = next(server.connections_by_id)
             conn.close = function() server.reactor:sleep(10) end
@@ -85,6 +85,7 @@ describe("graceful shutdown", function()
             signal.raise(signal.SIGTERM)
         end)
         local took = socket.gettime() - t0
+        raw:close()
         assert.is_true(took < 1.2, "took " .. took)
     end)
 
