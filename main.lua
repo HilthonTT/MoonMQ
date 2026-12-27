@@ -29,7 +29,15 @@ local function print_version(argv)
 end
 
 local COMMANDS = {
-    ["--repl"]    = function() repl() end,
+    ["--repl"]    = function()
+        -- The same variables examples/tcp_client.lua reads.
+        repl({ session_opts = {
+            host     = os.getenv("MOONMQ_HOST"),
+            port     = tonumber(os.getenv("MOONMQ_PORT")),
+            user     = os.getenv("MOONMQ_USER"),
+            password = os.getenv("MOONMQ_PASS"),
+        } })
+    end,
     ["version"]   = print_version,
     ["--version"] = print_version,
     ["-v"]        = print_version,

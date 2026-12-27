@@ -9,7 +9,7 @@ end
 
 describe("server options from config", function()
     it("fills the documented defaults for an empty config", function()
-        local opts = assert(options.from_config({}, no_env))
+        local opts = assert(options.from_config({ Server = { AllowInsecure = true } }, no_env))
         assert.are.equal("0.0.0.0", opts.host)
         assert.are.equal(9092, opts.port)
         assert.are.equal(options.DEFAULT_DATA_DIR, opts.data_dir)
@@ -25,7 +25,7 @@ describe("server options from config", function()
 
     it("passes server keys through and converts milliseconds", function()
         local opts = assert(options.from_config({ Server = {
-            Host = "10.0.0.1", Port = 9192, DataDir = "/var/moonmq", MaxTopics = 5,
+            Host = "10.0.0.1", AllowInsecure = true, Port = 9192, DataDir = "/var/moonmq", MaxTopics = 5,
             GroupCommit = { LingerMs = 4, MaxWaiters = 64 },
             Dlq = { Suffix = ".dead", MaxDeliveries = 3 },
         } }, no_env))
@@ -63,7 +63,7 @@ describe("server options from config", function()
 
     it("returns a TLS error instead of exiting", function()
         local opts, err = options.from_config({ Server = {
-            Tls = { CertFile = "/nonexistent.pem", KeyFile = "/nonexistent.key" } } }, no_env)
+            Host = "127.0.0.1", Tls = { CertFile = "/nonexistent.pem", KeyFile = "/nonexistent.key" } } }, no_env)
         assert.is_nil(opts)
         assert.is_truthy(err:find("Server.Tls"))
     end)

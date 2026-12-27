@@ -1,10 +1,14 @@
-local json = require("dkjson")
+local json  = require("dkjson")
+local env_m = require("src.config.env")
 
 local M = {}
 
+-- Layers, lowest first: appsettings.json, appsettings.<environment>.json,
+-- then MOONMQ__Section__Key variables (see env.lua).
+
 local function read_file(path)
     local f, err = io.open(path, "rb")
-    if not f then return nil end
+    if not f then return nil, err end
     local content = f:read("*a")
     f:close()
     return content
@@ -48,6 +52,28 @@ local function deep_merge(base, override)
     return result
 end
 
+-- A layer that sets one form of a credential replaces the other form from the
+-- layer below. PasswordHash outranks Password when both are present, so
+-- without this an overlay's Password would be ignored and the shipped
+-- credential would keep working.
+local function supersede_credentials(base, override)
+    local lower = type(base) == "table" and base.Auth
+    local upper = type(override) == "table" and override.Auth
+    if type(lower) ~= "table" or type(upper) ~= "table" then return end
+    local function set(v) return v ~= nil and v ~= "" end
+    if set(upper.Password) and not set(upper.PasswordHash) then
+        lower.PasswordHash = nil
+    elseif set(upper.PasswordHash) and not set(upper.Password) then
+        lower.Password = nil
+    end
+end
+
+local function apply_layer(base, override)
+    local lower = deep_copy(base)
+    supersede_credentials(lower, override)
+    return deep_merge(lower, override)
+end
+
 local function load_json(path, required)
     local content, ferr = read_file(path)
     if not content then
@@ -61,15 +87,20 @@ local function load_json(path, required)
     if not parsed then
         return nil, string.format("failed to parse %s: %s", path, perr)
     end
+    if type(parsed) ~= "table" then
+        return nil, string.format("%s must hold a JSON object", path)
+    end
     return parsed, nil
 end
 
 function M.load(opts)
     opts = opts or {}
-    local dir = opts.dir or "."
-    local env = opts.environment
-        or os.getenv("MOONMQ_ENVIRONMENT")
-        or "Development"
+    local vars = opts.env or env_m.all()
+    local dir = opts.dir or vars.MOONMQ_CONFIG_DIR or "."
+    local env = opts.environment or vars.MOONMQ_ENVIRONMENT or "Development"
+    if env:find("[/\\]") then
+        return nil, "MOONMQ_ENVIRONMENT must be a plain name, got " .. env
+    end
 
     local base_path = dir .. "/appsettings.json"
     local overlay_path = dir .. "/appsettings." .. env .. ".json"
@@ -80,7 +111,11 @@ function M.load(opts)
     local overlay, oerr = load_json(overlay_path, false)
     if oerr then return nil, oerr end
 
-    local merged = overlay and deep_merge(base, overlay) or base
+    local merged = overlay and apply_layer(base, overlay) or base
+
+    local overrides, verr = env_m.overlay(merged, vars)
+    if not overrides then return nil, "environment: " .. verr end
+    merged = apply_layer(merged, overrides)
     merged._environment = env
     return merged, nil
 end

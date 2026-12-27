@@ -112,14 +112,60 @@ local function quotas(qc, store)
     }), nil
 end
 
+-- The admin/admin hash appsettings.json ships with, and the placeholder older
+-- configs carried. Public knowledge, so neither may guard a reachable port.
+local SHIPPED_HASH = "pbkdf2-sha256$10000$6096aa2583c3e3dcf3191840323cb4ca$"
+    .. "0e6637445858964846bf82f04eba39ec72747cc61b566fb1f48a831fbecc4008"
+local WEAK_PASSWORDS = { admin = true, CHANGE_ME = true }
+
+local LOOPBACK = { ["localhost"] = true, ["::1"] = true }
+
+function M.is_loopback(host)
+    return LOOPBACK[host] == true or host:match("^127%.%d+%.%d+%.%d+$") ~= nil
+end
+
+-- Refuses a broker that anyone on the network could take over: no users, or
+-- the published default credential, on a non-loopback bind. Returns an error
+-- string, or nil when the combination is safe or explicitly allowed.
+function M.check_exposure(cfg)
+    local s, ac = cfg.Server or {}, cfg.Auth or {}
+    local host = s.Host or "0.0.0.0"
+    if s.AllowInsecure == true or M.is_loopback(host) then return nil end
+
+    local problem
+    local function weak(user)
+        return user.PasswordHash == SHIPPED_HASH
+            or ((user.PasswordHash == nil or user.PasswordHash == "")
+                and WEAK_PASSWORDS[user.Password])
+    end
+
+    local has_single = type(ac.Username) == "string" and ac.Username ~= ""
+        and ((ac.PasswordHash or "") ~= "" or (ac.Password or "") ~= "")
+    if has_single and weak(ac) then
+        problem = string.format("user %q still has the published default password",
+            ac.Username)
+    end
+    for _, user in ipairs(ac.Users or {}) do
+        if not problem and type(user) == "table" and weak(user) then
+            problem = string.format("user %q has a published default password",
+                tostring(user.Username))
+        end
+    end
+    if not has_single and #(ac.Users or {}) == 0 then
+        problem = "no credentials are configured, so any client would have full access"
+    end
+    if not problem then return nil end
+
+    return string.format("refusing to listen on %s: %s. Set Auth.PasswordHash "
+        .. "(`make hash PASSWORD=... SCRAM=1`), bind Server.Host to 127.0.0.1, "
+        .. "or set Server.AllowInsecure to true on an isolated network",
+        host, problem)
+end
+
 -- Returns authenticator, quotas, err. No credentials at all is the
 -- documented OPEN mode: nil, nil, nil with a warning.
 function M.auth(cfg)
     local ac = cfg.Auth or {}
-
-    if ac.Password == "CHANGE_ME" then
-        log:warn("default password in use; replace Auth.Password")
-    end
 
     local store, serr = users_m.load(ac)
     if serr then return nil, nil, "Auth config: " .. serr end
@@ -289,6 +335,9 @@ end
 function M.from_config(cfg, getenv)
     local s  = cfg.Server or {}
     local gc = s.GroupCommit or {}
+
+    local exposed = M.check_exposure(cfg)
+    if exposed then return nil, exposed end
 
     local authenticator, q, aerr = M.auth(cfg)
     if aerr then return nil, aerr end
