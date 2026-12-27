@@ -1,0 +1,27 @@
+<!doctype html>
+<!-- Source of assets/social-preview.png; `make social-preview` renders it. -->
+<meta charset="utf-8">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;600&display=block">
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  body { width: 1280px; height: 640px; padding: 80px; background: #0f1424; color: #e9ecf6;
+         font-family: "IBM Plex Sans", sans-serif; display: grid; grid-template-columns: 540px 1fr;
+         gap: 64px; align-items: center; }
+  .brand { display: flex; align-items: center; gap: 26px; font-size: 76px; font-weight: 600; letter-spacing: -.02em; }
+  .brand img { width: 104px; height: 104px; }
+  p { margin-top: 36px; font-size: 35px; line-height: 1.35; color: #c3cbe0; }
+  .log { font: 500 20px "IBM Plex Mono", monospace; display: grid; gap: 18px; }
+  .row { display: grid; grid-template-columns: repeat(8, 1fr); gap: 6px; }
+  .row i { font-style: normal; text-align: center; padding: 16px 0; border-radius: 5px; background: #1d2540; color: #a3adc6; }
+  .row i.r { background: #2f55d4; color: #fff; }
+</style>
+<main>
+  <div class="brand"><img src="logo.svg" alt="">MoonMQ</div>
+  <p>A partitioned message broker, written in Lua</p>
+</main>
+<div class="log" aria-hidden="true">
+  <div class="row"><i class="r">118</i><i class="r">119</i><i class="r">120</i><i class="r">121</i><i class="r">122</i><i class="">123</i><i class="">124</i><b></b></div>
+  <div class="row"><i class="r">94</i><i class="r">95</i><i class="r">96</i><i class="r">97</i><i class="r">98</i><b></b><b></b><b></b></div>
+  <div class="row"><i class="r">131</i><i class="r">132</i><i class="r">133</i><i class="r">134</i><i class="">135</i><i class="">136</i><i class="">137</i><i class="">138</i></div>
+  <div class="row"><i class="r">107</i><i class="r">108</i><i class="r">109</i><i class="">110</i><i class="">111</i><i class="">112</i><b></b><b></b></div>
+</div>

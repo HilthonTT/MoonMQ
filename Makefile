@@ -1,6 +1,7 @@
 LUA    ?= lua5.4
 DOCKER ?= docker
 IMAGE  ?= moonmq:local
+CHROME ?= chromium
 
 # Versions live in moonmq-scm-1.rockspec and scripts/install-rocks.sh.
 # System-wide installs need sudo; `make deps ROCKS_FLAGS=--local` does not.
@@ -41,4 +42,10 @@ docker:
 website:
 	cd website && npm ci && npm run build
 
-.PHONY: deps test smoke lint check run server gateway example hash docker website
+# Renders assets/social-preview.html with any Chromium-based browser.
+social-preview:
+	$(CHROME) --headless --hide-scrollbars --virtual-time-budget=8000 --window-size=1280,640 \
+		--screenshot=$(CURDIR)/assets/social-preview.png file://$(CURDIR)/assets/social-preview.html
+	cp assets/social-preview.png website/public/social-preview.png
+
+.PHONY: deps test smoke lint check run server gateway example hash docker website social-preview

@@ -3,9 +3,9 @@ name: Website
 on:
   push:
     branches: [main]
-    paths: ["website/**", "docs/**", "DESIGN.md", "CONTRIBUTING.md", ".github/workflows/website.yml"]
+    paths: ["website/**", "docs/**", "CONTRIBUTING.md", ".github/workflows/website.yml"]
   pull_request:
-    paths: ["website/**", "docs/**", "DESIGN.md", "CONTRIBUTING.md", ".github/workflows/website.yml"]
+    paths: ["website/**", "docs/**", "CONTRIBUTING.md", ".github/workflows/website.yml"]
   workflow_dispatch:
 
 permissions:
