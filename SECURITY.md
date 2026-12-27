@@ -29,18 +29,19 @@ supported — fixes are not backported.
 These are documented behaviours, not vulnerabilities. Report them only if you
 have found a way around the documented boundary.
 
-- **The broker starts open when no usable credential is configured.** It logs
-  a warning and accepts any `AUTH`. Set `Auth.PasswordHash` before exposing a
-  port. See [docs/configuration.md](docs/configuration.md).
+- **On a loopback address the broker accepts the published `admin`/`admin`
+  credential, or none at all.** It refuses to start that way on any other
+  address unless `Server.AllowInsecure` is set. See
+  [docs/configuration.mdx](docs/configuration.mdx#network-exposure).
 - **The metrics/stats HTTP endpoints are unauthenticated unless
   `Server.MetricsAuth` is set** (a bearer token, also readable from
   `MOONMQ_METRICS_TOKEN`, or HTTP Basic against `Auth.Users`). They bind
   `127.0.0.1:9090` by default; `/health` is always open. See
-  [docs/security.md](docs/security.md).
+  [docs/security.mdx](docs/security.mdx).
 - **Every listener is plaintext until its `Tls` block is set.** Client
   (`Server.Tls`), metrics (`Server.MetricsTls`), cluster (`Cluster.Tls`) and
   replication (`Replication.Tls`) traffic is plaintext TCP/HTTP by default.
-  Configure TLS (optionally mTLS) per [docs/security.md](docs/security.md), or
+  Configure TLS (optionally mTLS) per [docs/security.mdx](docs/security.mdx), or
   run MoonMQ on a trusted network.
 - **Inter-broker endpoints trust the peer list.** Cluster membership is static
   config. Peers are authenticated only by the shared `Token`

@@ -1,0 +1,93 @@
+---
+title: Docker
+description: Build the image, run a broker with a persistent volume, and add the HTTP gateway.
+---
+
+The image runs the broker as an unprivileged user (uid 10001) on Debian slim,
+with every native dependency compiled in. It contains no compiler and works
+with a read-only root filesystem.
+
+## Start a broker
+
+The image listens on all interfaces, so it **refuses to start with the default
+password**. Create a credential first:
+
+```bash
+make docker                       # builds moonmq:local
+mkdir -p secrets
+printf '%s' 'your password' | docker run --rm -i moonmq:local hash --scram > secrets/admin_hash
+docker compose up -d
+docker compose ps                 # healthy after a few seconds
+```
+
+`compose.yaml` keeps the log in a named volume and publishes port 9092 on the
+host's loopback address only, because the listener is plaintext until you
+configure TLS. The `secrets/` directory is ignored by Git.
+
+> [!NOTE]
+> The container user must be able to read the secret files. If your umask is
+> stricter than `022`, run `chmod 644 secrets/*`.
+
+## Subcommands
+
+| Command | Runs |
+| --- | --- |
+| `broker` (default) | the broker |
+| `gateway` | the HTTP gateway |
+| `console` | the [MQL console](mql.mdx) |
+| `hash [--scram]` | the password hasher; reads the password from stdin |
+| `healthcheck` | the probe behind the image's `HEALTHCHECK` |
+| `version` | version and commit |
+
+Open a console against the running broker:
+
+```bash
+docker compose exec -e MOONMQ_PASS='your password' broker moonmq console
+```
+
+## Configuration
+
+Set any key from `appsettings.json` with a `MOONMQ__Section__Key` variable, or
+point `…__FILE` at a mounted secret. See
+[environment variables](configuration.mdx#environment-variables).
+
+```yaml
+environment:
+  MOONMQ__Server__MaxTopics: 4096
+  MOONMQ__Server__Tls: '{"CertFile": "/run/secrets/tls_crt", "KeyFile": "/run/secrets/tls_key"}'
+  MOONMQ__Server__MetricsHost: 0.0.0.0
+  MOONMQ__Server__MetricsAuth__Token__FILE: /run/secrets/metrics_token
+```
+
+The metrics listener stays on the container's loopback address by default,
+which is enough for the health check. Set `MetricsHost` as above, together with
+a token, to let Prometheus scrape it.
+
+To use a whole file instead, mount a directory holding `appsettings.json` and
+set `MOONMQ_CONFIG_DIR` to it.
+
+## HTTP gateway
+
+The gateway runs from the same image behind a Compose profile:
+
+```bash
+openssl rand -hex 32 > secrets/gateway_token
+printf '%s' 'your password' > secrets/gateway_password
+docker compose --profile gateway up -d
+
+curl -H "Authorization: Bearer $(cat secrets/gateway_token)" http://127.0.0.1:8080/topics
+```
+
+It logs in as `admin` in the sample file. Give it a
+[user of its own](configuration.mdx#http-gateway) before you rely on it.
+
+## Data and shutdown
+
+All state lives in `/var/lib/moonmq`. `docker stop` sends `SIGTERM`; the broker
+tells its clients, closes its partitions and records a clean shutdown, so the next start skips
+most of the recovery scan. Allow it enough time: the Compose file sets a
+30-second grace period. `docker kill --signal HUP` reloads certificates and
+users.
+
+One volume belongs to one broker. Two brokers on the same data directory will
+corrupt it.

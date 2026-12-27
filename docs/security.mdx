@@ -1,4 +1,7 @@
-# Users, ACLs, SCRAM, quotas, and TLS
+---
+title: Security
+description: Users, ACLs, SCRAM, quotas, TLS and metrics authentication.
+---
 
 Everything here is **opt-in and backwards compatible**. A broker running the
 config it ran yesterday behaves exactly as it did yesterday: one account, full
@@ -52,15 +55,16 @@ For more than one tenant, use `Auth.Users`:
 for 15 minutes after 5 failures in a minute.
 `MaxFailures` / `FailureWindow` / `BanDuration` are per **IP**, not per account,
 and are shared by every mechanism (plain, SCRAM and EXTERNAL) — an attacker
-rotating usernames still trips
-one counter.
+rotating usernames still trips one counter. A successful login forgives only
+that user's own failures, and never lifts a ban.
 
 **Configuration errors are fatal.** An unparseable credential, an unknown
 operation, a duplicate username, or an unknown quota key stops the broker at
 boot with the offending entry named. A security config that fails open because
 of a typo is the failure this is written to prevent. The one non-fatal case is
-*no credentials at all*, which remains the documented OPEN mode: the broker
-warns and lets everyone do everything.
+*no credentials at all*, the OPEN mode: the broker warns and lets everyone do
+everything. It starts that way only on a loopback address, or with
+`Server.AllowInsecure`.
 
 A user with neither `Superuser` nor `Acls` gets a boot warning: it can
 authenticate and then be denied on every request, which is almost always a
@@ -306,7 +310,7 @@ client opens.
 | `ProduceRecordsPerSec` | records appended |
 | `ProduceBytesPerSec` | key + value + header bytes appended |
 | `FetchRecordsPerSec` | records delivered, pull or push |
-| `FetchBytesPerSec` | key + value bytes delivered |
+| `FetchBytesPerSec` | key + value + header bytes delivered |
 
 * `0` (or absent) means unlimited. An **all-zero block on a user** is how you
   opt that account out of `Default` — an absent block inherits it.
@@ -665,6 +669,6 @@ missing.
     inter-broker port is reachable beyond loopback.
 13. If you run the HTTP gateway, give it its own token and a non-superuser
     `Gateway.MoonMQUsername` (see
-    [configuration.md](configuration.md#http-gateway)).
+    [Configuration](configuration.mdx#http-gateway)).
 14. Grant `transactional_id:write` only on the producer names each
     application owns.

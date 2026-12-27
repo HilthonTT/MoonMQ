@@ -1,4 +1,7 @@
-# Replication and automatic failover
+---
+title: Replication
+description: Static replication, automatic failover and the in-sync set.
+---
 
 MoonMQ has two replication modes, chosen by `Server.Replication.Failover`:
 
@@ -116,12 +119,12 @@ follower.
 
 The leader tracks each follower's position from its fetch requests:
 
-* **shrink** — a follower that has not been at the leader's log end for
-  `IsrLagSeconds` is proposed out of the ISR. It stays in the set `acks=all`
+* **shrink** — a follower counts as caught up when it holds everything the
+  leader had at its previous fetch, so steady writes do not push it out. One
+  that has not caught up for `IsrLagSeconds` is proposed out of the ISR. It stays in the set `acks=all`
   waits for until that change commits.
-* **expand** — a follower whose every partition has reached the high
-  watermark is proposed back in, and `acks=all` starts waiting for it
-  immediately, before the change commits.
+* **expand** — `acks=all` first starts waiting for a follower that keeps up.
+  Once it holds every record acknowledged without it, it is proposed back in.
 
 Waiting for the larger of the two sets while a change is pending is what keeps
 "every ISR member has every acknowledged record" true across the change.
@@ -156,6 +159,11 @@ leader's oldest offset), the leader tells it to reset that partition to the
 leader's log start.
 
 ## Guarantees and limits
+
+> [!WARNING]
+> Offset commits are acknowledged before they reach the in-sync set, even with
+> `acks=all`. After a failover a group can resume from an older offset and see
+> some records again, so consumers must tolerate duplicates.
 
 * A record acknowledged with `acks=all` survives the loss of any minority of
   replicas. `acks=leader` and `acks=none` records written after the last

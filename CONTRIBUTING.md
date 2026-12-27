@@ -12,8 +12,8 @@ Found a security issue? Don't open an issue — follow
 Linux (or WSL on Windows) with Lua 5.4:
 
 ```bash
-sudo apt install lua5.4 liblua5.4-dev luarocks wget libssl-dev zlib1g-dev
-make deps          # busted, luasocket, dkjson, lua-zlib, luaossl, luasec, luacheck, …
+sudo apt install lua5.4 liblua5.4-dev luarocks build-essential wget libssl-dev zlib1g-dev
+sudo make deps     # or: make deps ROCKS_FLAGS=--local
 ```
 
 Windows note: the test/lint toolchain assumes POSIX (luaposix for real
@@ -21,6 +21,9 @@ fsync, lua-zlib builds). Develop on Windows if you like, but **run the
 checks in WSL** — that's also what CI (Ubuntu) matches. If your working
 tree is on a Windows drive, prefer the Windows-side `git status` (WSL git
 without `core.autocrlf` reports phantom CRLF diffs).
+
+Runtime rock versions are pinned in `moonmq-scm-1.rockspec`; test and console
+tools in `scripts/install-rocks.sh`. Bump them there.
 
 ## The gate
 
@@ -87,25 +90,19 @@ The codebase is deliberately consistent; match what's around you.
   break vs. read-compat), and update `docs/`.
 * New config keys: map them from `appsettings.json` in
   `src/config/options.lua`, add a case to `spec/server/options_spec.lua`, document
-  them in [docs/configuration.md](docs/configuration.md) (or the feature's
+  them in [docs/configuration.mdx](docs/configuration.mdx) (or the feature's
   own doc), and give them safe defaults
   (features off, loopback binds). Builders there return `nil, err` instead
   of exiting; `main.lua` owns the one exit path.
 
-## Docs map
+## Documentation
 
-* [README](README.md) — feature overview and quick start
-* [DESIGN.md](DESIGN.md) — layering, module map, data flow, wire protocol
-* [docs/installation.md](docs/installation.md) — dependencies, fallbacks, luaposix build, Windows
-* [docs/configuration.md](docs/configuration.md) — every `appsettings.json` section
-* [docs/client.md](docs/client.md) — the Lua client API
-* [docs/headers.md](docs/headers.md) — record headers and their encoding
-* [docs/security.md](docs/security.md) — TLS, users, ACLs, SCRAM, quotas, metrics auth
-* [docs/replication.md](docs/replication.md) — replication, failover, in-sync replicas
-* [docs/cluster.md](docs/cluster.md) — clustering, reassignment, autobalancer, Raft controller
-* [docs/transactions.md](docs/transactions.md) — transaction semantics
-* [docs/batching.md](docs/batching.md) — batch wire formats and guarantees
-* [docs/dlq.md](docs/dlq.md) — dead-letter queue and NACK semantics
-* [docs/mql.md](docs/mql.md) — the interactive console's grammar
-* [docs/roadmap-security-consensus.md](docs/roadmap-security-consensus.md) — design notes behind TLS and controller consensus
-* [website/](website/README.md) — the documentation site; it renders the files above, so edit them rather than the site
+The files in `docs/` are the only source. GitHub shows them as they are and
+[website/](website/README.md) renders them, together with this file.
+
+* Each file starts with a `title` and `description` and has no `#` heading.
+* Link to other pages by relative path (`security.mdx#5-tls`). The build fails
+  on a link to a page that does not exist.
+* MDX treats `<` and `{` as code. Put them in backticks.
+* Use `> [!NOTE]` and `> [!WARNING]` for callouts.
+* Add a new page to `website/lib/navigation.ts`.

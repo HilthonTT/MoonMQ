@@ -1,4 +1,7 @@
-# Roadmap notes: TLS and controller consensus (both shipped)
+---
+title: Design notes
+description: The proposals behind TLS, controller consensus and transactions, kept as a record.
+---
 
 Two design gaps assessed on 2026-07-19, alongside the batch that shipped
 producer-state expiry, cross-broker transactional produce, and cluster-wide
@@ -7,7 +10,7 @@ records the integration points so the work can start without re-scoping.
 
 > **Update (2026-08-29). TLS has shipped** — along with multi-user auth, ACLs,
 > SCRAM-SHA-256, quotas and metrics-endpoint authentication. See
-> [security.md](security.md); the TLS section below is kept as the record of
+> [Security](security.mdx); the TLS section below is kept as the record of
 > what was planned and how it actually landed.
 >
 > It went in essentially as scoped, in the order the note recommended. What is
@@ -43,7 +46,7 @@ records the integration points so the work can start without re-scoping.
 > TLS 1.3, with `tls-server-end-point` kept for TLS 1.2. `tls-unique` was
 > deliberately left out. mTLS client certificates can now authenticate on
 > their own through SASL EXTERNAL, mapped to users by `CertificateNames`.
-> See [security.md](security.md#certificate-login-sasl-external).
+> See [Security](security.mdx#certificate-login-sasl-external).
 > `ChannelBinding` is `preferred` by default and `required` is available.
 >
 > Certificate reload is `SIGHUP`. The mechanism is smaller than expected —
@@ -98,7 +101,7 @@ not exercise the handshake paths at all).
 > `src/raft/` holds the store, the node state machine, the reactor
 > service and a `ControllerFence`-shaped adapter, so `cluster_server.lua` and
 > `balance_loop.lua` see the same interface whether consensus is on or off.
-> See [cluster.md](cluster.md).
+> See [Clustering](cluster.mdx).
 >
 > Three departures from the plan below:
 >
@@ -151,3 +154,93 @@ follows deliberately avoids it).
 - `X-Cluster-Token` shared secret on every inter-broker request.
 - Controller epoch headers + durable fence on mutating routes.
 - Loopback-by-default binds for cluster/replication/metrics listeners.
+
+## Transactions: the original proposal
+
+Everything below has since landed (including `read_committed` + LSO as of
+2026-07-18); the section is retained as the design rationale.
+
+- **Consumer subsystem.** `commit_offset` / `load_offset` are now durable
+  (`src/broker/consumer.lua` → `OffsetManager`).
+- **`__consumer_offsets` topic.** Implemented (`src/storage/offset_manager.lua`);
+  `__producer_state` and `__transaction_state` follow the same internal-topic
+  pattern.
+
+### Components
+
+1. **Transaction coordinator.** A new broker subsystem that owns
+   `__transaction_state`. Producers route `INIT_PRODUCER_ID` to the
+   coordinator, which tracks `(transactional_id → (PID, epoch, state))`
+   durably. *As shipped:* the server assigns PIDs inline from
+   `__producer_state`, and `src/broker/txn_coordinator.lua` owns the
+   transaction state.
+
+2. **Producer epochs.** PIDs become 2-field: `(pid: u64, epoch: u16)`.
+   On reconnect with a known `transactional_id`, the coordinator bumps
+   epoch and fences older sessions (rejects writes with stale epoch
+   via `ERR_PRODUCER_FENCED`).
+
+3. **Control records.** Every transactional log append carries a
+   marker bit. The coordinator writes `COMMIT` / `ABORT` control
+   records to every affected partition at txn boundary. The records
+   are written through the same log path so consumers see them.
+
+4. **Read-committed isolation.** Consumers in `read_committed` mode
+   stop at the **Last Stable Offset (LSO)** — the smallest offset
+   above which any partition has uncommitted transactional records.
+   Aborted records below LSO are filtered out at read time using the
+   ABORT markers.
+
+5. **Transactional offset commit.** `OFFSET_COMMIT_REQUEST` carries the
+   PID + epoch + sequence; the offset commit becomes part of the txn
+   and only takes effect when the COMMIT control record lands.
+
+### Opcodes (proposed)
+
+*As shipped:* `INIT_TRANSACTIONAL_ID` became `INIT_PRODUCER_ID` with a
+`producer_name`; `ADD_PARTITIONS_TO_TXN` became implicit enrolment on the
+first transactional produce to a partition; `WRITE_TXN_MARKERS` became the
+inter-broker `/cluster/txn/enroll` and `/cluster/txn/resolve` endpoints.
+`BEGIN_TXN`, `END_TXN` and `TXN_OFFSET_COMMIT` shipped as proposed.
+
+| Op                              | Notes                                |
+|---------------------------------|--------------------------------------|
+| `INIT_TRANSACTIONAL_ID`         | Negotiates PID + epoch for txn-id   |
+| `BEGIN_TXN`                     | Starts a transaction                |
+| `ADD_PARTITIONS_TO_TXN`         | Coordinator-tracked participation   |
+| `END_TXN`                       | COMMIT / ABORT                      |
+| `TXN_OFFSET_COMMIT`             | Transactional offset commit         |
+| `WRITE_TXN_MARKERS` (internal)  | Coordinator → partition leaders     |
+
+### Error codes (proposed)
+
+| Code  | Name                              |
+|------:|-----------------------------------|
+| 50    | `ERR_PRODUCER_FENCED`             |
+| 51    | `ERR_INVALID_TXN_STATE`           |
+| 52    | `ERR_TRANSACTION_TIMED_OUT`       |
+| 53    | `ERR_OFFSETS_OUT_OF_RANGE_FOR_TXN`|
+
+### Storage shape
+
+- `__transaction_state` partition-of-N stores
+  `(transactional_id, pid, epoch, state, participating_partitions[],
+  last_update_ms, timeout_ms)`.
+- Per-partition log adds a 1-bit transactional flag in the record
+  header (claim one of the high bits of `key_size`, or add a v2
+  record format with a leading control byte).
+
+### Migration
+
+Plan:
+
+1. Land consumer groups + durable offset commit (blocking).
+2. Add `__consumer_offsets` and `__transaction_state` as internal
+   topics (broker-managed, not user-creatable).
+3. Add v2 record format with the control flag.
+4. Wire coordinator + new opcodes.
+5. Extend the consumer to honour `read_committed` + LSO.
+6. Once all above land, the in-memory PID table becomes a
+   short-circuit: producers with `transactional_id == nil` keep the
+   session-scoped behaviour; producers with a txn-id go through the
+   coordinator.

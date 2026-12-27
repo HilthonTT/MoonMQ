@@ -1,11 +1,11 @@
 <p align="center">
-  <img src="assets/logo.svg" alt="MoonMQ logo" width="160" />
+  <img src="assets/logo.svg" alt="MoonMQ logo" width="112" />
 </p>
 
 <h1 align="center">MoonMQ</h1>
 
 <p align="center">
-  A log-structured, partitioned message broker written in <b>pure Lua</b>.
+  A log-structured, partitioned message broker written in Lua 5.4.
 </p>
 
 <p align="center">
@@ -22,63 +22,78 @@ append-only logs with CRC-checked on-disk records.
 
 | | |
 | --- | --- |
-| **Storage** | Segmented log with time + offset indexes, group-commit fsync, retention, crash recovery; jocko-style backend with key compaction |
+| **Storage** | Segmented log with time + offset indexes, group-commit fsync, retention, crash recovery; a second backend with key compaction |
 | **Delivery** | Pull (`FETCH`) or push (`SUBSCRIBE`), record headers, consumer groups with durable offsets, DLQ with NACK, batching on both sides |
 | **Correctness** | Idempotent producer, multi-partition transactions, `read_committed` |
 | **Replication** | Raft-elected leader, in-sync replica set for `acks=all`, high watermark, epoch-based truncation, client leader-following |
 | **Cluster** | Static peers, autobalancer, live partition migration, cluster-wide groups, optional Raft metadata controller |
-| **Security** | TLS/mTLS with `SIGHUP` reload, per-user ACLs, SCRAM-SHA-256 with channel binding, SASL EXTERNAL, quotas |
-| **Ops** | Prometheus `/metrics`, JSON `/stats`, per-IP lockout, SQL-like console (MQL) |
+| **Security** | TLS/mTLS with `SIGHUP` reload, per-user ACLs, SCRAM-SHA-256 with channel binding, client-certificate login, quotas |
+| **Ops** | Prometheus `/metrics`, JSON `/stats`, per-IP lockout, SQL-like console, HTTP gateway, Docker image |
 
 ## Quick start
 
+On Debian or Ubuntu:
+
 ```bash
-sudo apt install lua5.4 liblua5.4-dev luarocks libssl-dev zlib1g-dev   # Debian/Ubuntu
-make deps          # Lua dependencies, see docs/installation.md
-make run           # or: lua5.4 main.lua  (--repl for the MQL console)
-make gateway       # optional HTTP gateway in front of the broker (Gateway in appsettings.json)
+sudo apt install lua5.4 liblua5.4-dev luarocks build-essential libssl-dev zlib1g-dev
+sudo make deps
+make run           # 127.0.0.1:9092, user admin, password admin
 ```
+
+With Docker, which needs a credential of your own because it listens on all
+interfaces:
+
+```bash
+make docker
+mkdir -p secrets
+printf '%s' 'your password' | docker run --rm -i moonmq:local hash --scram > secrets/admin_hash
+docker compose up -d
+```
+
+Then, from Lua:
 
 ```lua
 local Client = require("src.client")
 local c = assert(Client.new{ host = "127.0.0.1", port = 9092,
                              username = "admin", password = "admin" })
 
-assert(c:produce("orders", "key-1", "payload", { ["trace-id"] = "abc123" }))
-local res = assert(c:join_group("billing", { "orders" }))
+assert(c:create_topic("orders", 4))
+assert(c:produce("orders", "customer-42", "order placed", { ["trace-id"] = "abc123" }))
+
+for _, record in ipairs(assert(c:fetch("orders", "billing", 100))) do
+    print(record.partition, record.offset, record.value)
+end
 ```
 
-More in [docs/client.md](docs/client.md) and `examples/`.
+`lua5.4 main.lua --repl` opens the console and `make gateway` starts the HTTP
+gateway. More client code is in `examples/`.
 
 > [!WARNING]
-> With no credential configured the broker starts **open**, every listener is
-> **plaintext** until a `Tls` block says otherwise, and the metrics endpoints
-> are unauthenticated by default. See [docs/security.md](docs/security.md).
-
-## Testing
-
-```bash
-make check         # luacheck + busted + storage smoke test — what CI runs
-make test          # busted only
-```
+> Every listener is **plaintext** until a `Tls` block says otherwise. The broker
+> refuses to start on a reachable address without a credential of your own.
+> Read [Running in production](docs/production.mdx) before exposing it.
 
 ## Documentation
 
-The same docs are published at **[hilthontt.github.io/MoonMQ](https://hilthontt.github.io/MoonMQ/)**
-(built from `website/`). Start with [DESIGN.md](DESIGN.md), then
-[CONTRIBUTING.md](CONTRIBUTING.md).
+Published at **[hilthontt.github.io/MoonMQ](https://hilthontt.github.io/MoonMQ/)**
+from the files in [`docs/`](docs/).
 
-| Doc | Covers |
-| --- | --- |
-| [installation](docs/installation.md) | Dependencies, fallbacks, luaposix build, Windows |
-| [configuration](docs/configuration.md) | `appsettings.json`, connection limits, password hashes, cluster/replication blocks |
-| [client](docs/client.md) | Client API, lag, seeking by time, admin calls |
-| [headers](docs/headers.md) | Record headers: API, limits, on-disk and wire encoding |
-| [security](docs/security.md) | TLS, users, ACLs, SCRAM, quotas, metrics auth |
-| [replication](docs/replication.md) | Replication, failover, in-sync replicas |
-| [cluster](docs/cluster.md) | Clustering, reassignment, autobalancer, Raft controller |
-| [transactions](docs/transactions.md) | Idempotence, transactions, `read_committed` |
-| [batching](docs/batching.md) · [dlq](docs/dlq.md) · [mql](docs/mql.md) | Batch formats · dead letters · console grammar |
+- **Getting started:** [introduction](docs/index.mdx), [installation](docs/installation.mdx),
+  [Docker](docs/docker.mdx), [configuration](docs/configuration.mdx)
+- **Using it:** [client API](docs/client.mdx), [headers](docs/headers.mdx),
+  [batching](docs/batching.mdx), [dead letters](docs/dlq.mdx),
+  [transactions](docs/transactions.mdx), [console](docs/mql.mdx)
+- **Operating it:** [production](docs/production.mdx), [security](docs/security.mdx),
+  [replication](docs/replication.mdx), [clustering](docs/cluster.mdx)
+- **Internals:** [architecture](docs/architecture.mdx), [design notes](docs/design-notes.mdx),
+  [contributing](CONTRIBUTING.md)
+
+## Development
+
+```bash
+make check         # luacheck, busted and the storage smoke test, as in CI
+make website       # builds the documentation site
+```
 
 ## Credits
 

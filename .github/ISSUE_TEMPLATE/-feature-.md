@@ -25,7 +25,7 @@ What does this touch?
 - [ ] Observability (metrics / stats)
 - [ ] Client library
 **Prior art**
-How does Kafka (or another broker) handle this? MoonMQ tracks Kafka-style semantics — link the relevant design/KIP if there is one. See `docs/transactions.md` for the deferred transaction design.
+How does Kafka (or another broker) handle this? MoonMQ tracks Kafka-style semantics — link the relevant design/KIP if there is one. See `docs/transactions.mdx` for the deferred transaction design.
  
 **Protocol / compatibility impact**
 - Does it add or change an opcode (`0x01`–`0x7F` request / `0x80`–`0xFE` reply)?

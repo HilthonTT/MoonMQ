@@ -1,0 +1,57 @@
+---
+title: Installation
+description: Dependencies, what happens without them, and platform notes.
+---
+
+```bash
+sudo apt install lua5.4 liblua5.4-dev luarocks build-essential libssl-dev zlib1g-dev
+sudo make deps     # or: make deps ROCKS_FLAGS=--local
+make run
+```
+
+`make deps` installs the pinned runtime rocks from `moonmq-scm-1.rockspec`, plus
+the test tools and line editing for the console. To skip all of this, use
+[Docker](docker.mdx).
+
+## Requirements
+
+- **Lua 5.4** — uses native bitwise operators and `goto`/labels
+- **LuaSocket** — TCP networking
+- **dkjson** — pure-Lua JSON, reads `appsettings.json`
+- **luaposix** (Linux) — real `fsync`/`ftruncate`, so `acks=1` actually hits
+  disk. Also gives `src/io/fs.lua` syscall-based directory access: without it
+  every `is_dir`/`read_dir`/`mkdir` forks a process **on the reactor thread**
+  (measured on ext4: 23 ms per `test -d` against 2.5 µs for a `stat`, and 42
+  process spawns just to open ten partitions)
+- **lua-zlib** — gzip compression *and* the native CRC-32 every record is
+  checksummed with. The pure-Lua fallback runs at ~16 MB/s against ~740 MB/s
+- **luaossl** — native PBKDF2 for password verification. Without it a login
+  costs **3.2 s of reactor time at 10,000 iterations and ~190 s at the
+  recommended 600,000**, versus 5 ms and 0.29 s natively. Needs `libssl-dev`
+- **luasec** — TLS on the client, metrics, cluster and replication listeners.
+  Without it the broker still boots and only refuses configurations that ask
+  for TLS. Needs `libssl-dev`
+
+luaposix is **required** on Linux — `src/io/io_sync.lua` has no other way to
+fsync. lua-zlib, luaossl and luasec are optional: without them the broker still
+boots and falls back to pure Lua (or, for luasec, to plaintext-only), logging
+which backend it picked (`filesystem backend=…`, `PBKDF2 backend=…`) at
+startup. Those fallbacks are correct, not fast — a production broker wants
+them all. Snappy compression additionally needs LuaJIT FFI + `libsnappy`;
+SHA-256/HMAC is vendored (`src/vendor/sha2.lua`) with nothing to install.
+
+## Notes for Debian and Ubuntu
+
+- The packaged LuaRocks runs under Lua 5.1, and current luaposix cannot be
+  built that way. `scripts/install-rocks.sh`, which `make deps` calls, runs it
+  under Lua 5.4 instead. Use the script rather than calling `luarocks` yourself.
+- LuaRocks can fail to download with `bad argument #2 to 'method' (string
+  expected, got light userdata)` when another luasec is installed. Install
+  `wget`, then run `luarocks config --scope user fs_use_modules false`.
+- To check the result, run `make run` and look for `filesystem backend=posix`
+  and `PBKDF2 backend=openssl` in the log.
+
+## Windows
+
+`src/io/io_sync.lua` falls back to LuaJIT FFI (`_commit`, `_chsize_s` from the
+C runtime), so Windows needs **LuaJIT** rather than stock Lua 5.4.

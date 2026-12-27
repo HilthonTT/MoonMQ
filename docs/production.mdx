@@ -1,0 +1,104 @@
+---
+title: Running in production
+description: A checklist for security, durability, monitoring and upgrades.
+---
+
+MoonMQ is pre-1.0. The defaults suit a laptop; work through this page before
+anything depends on the broker.
+
+## Security
+
+1. **Replace the credential.** Generate one with
+   `make hash PASSWORD=… SCRAM=1` and set `Auth.PasswordHash`. The broker will
+   not bind a reachable address without a credential of your own.
+2. **Turn on TLS** for the client listener, and for the cluster, replication
+   and metrics listeners if you use them. See [TLS](security.mdx#5-tls).
+3. **Give each application its own user** with only the ACLs it needs. A lone
+   `Auth.Username` is a superuser. See [ACLs](security.mdx#2-acls).
+4. **Set a `Token`** on the cluster and replication ports. Without one, or
+   mTLS, anything that can reach those ports is treated as a peer.
+5. **Protect the metrics port** if it leaves loopback: `/stats` lists every
+   topic name.
+
+## Durability
+
+| Goal | Setting |
+| --- | --- |
+| Survive a process crash | `Acks: "leader"` (the default) acknowledges after fsync |
+| Survive losing a machine | Three replicas with `Failover`, `Acks: "all"` and `MinInsyncReplicas: 2` |
+| Lowest latency, may lose recent records | `Acks: "none"` |
+
+fsync only means something if luaposix is installed. The startup log says which
+backend is active; it should read `filesystem backend=posix`.
+
+If the log reports a failed fsync, restart the broker and check the disk. Linux
+may have dropped the unwritten data, and a later fsync can still succeed.
+
+## Native dependencies
+
+The broker runs without lua-zlib and luaossl, but slowly enough to matter: a
+password login in pure Lua blocks the event loop for minutes at the recommended
+iteration count. Check the startup log for `PBKDF2 backend=openssl`. The Docker
+image has everything.
+
+## Monitoring
+
+`GET /health` is a liveness probe and needs no credential. Scrape
+`GET /metrics`, and alert on these first:
+
+| Metric | Why |
+| --- | --- |
+| `moonmq_connections_refused_fd_total` | clients are being turned away; raise `FdReserve` or add a broker |
+| `moonmq_dlq_records_total` | consumers are failing on records |
+| `moonmq_auth_failures_total` | a misconfigured client or someone guessing |
+| `moonmq_replication_isr_size` | a replica has fallen behind |
+| `moonmq_txn_timeouts_total` | abandoned transactions held back `read_committed` consumers |
+
+`scripts/lag_monitor.py` and `scripts/performance_monitor.py` report consumer
+lag and throughput from the same endpoints.
+
+## Limits to plan for
+
+- **Descriptors.** A broker cannot watch a descriptor numbered 1024 or above.
+  Every open partition holds log and index files, so raise `FdReserve` on a
+  broker with many partitions.
+- **One core.** Work that blocks the event loop blocks every client. Scale out
+  with more brokers, not a larger machine.
+- **Disk.** Retention is time based by default. Set `retention` per topic and
+  watch free space yourself.
+
+## Run it under systemd
+
+```ini
+[Unit]
+Description=MoonMQ broker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=moonmq
+WorkingDirectory=/opt/moonmq
+Environment=MOONMQ_ENVIRONMENT=Production
+Environment=MOONMQ__Server__DataDir=/var/lib/moonmq
+Environment=MOONMQ__Auth__PasswordHash__FILE=/etc/moonmq/admin_hash
+ExecStart=/usr/bin/lua5.4 main.lua
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+TimeoutStopSec=30
+LimitNOFILE=4096
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/moonmq
+
+[Install]
+WantedBy=multi-user.target
+```
+
+## Backups and upgrades
+
+Stop the broker and copy the data directory, or snapshot the volume. A copy
+taken while it runs can hold a torn tail, which recovery truncates.
+
+Read the release notes before upgrading; there are no release branches, and
+fixes land only on `main`. In a replicated group, upgrade followers first and
+the leader last.

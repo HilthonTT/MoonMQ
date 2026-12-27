@@ -1,4 +1,7 @@
-# Record headers
+---
+title: Record headers
+description: Header API, limits, and the on-disk and wire encoding.
+---
 
 Every record can carry an ordered list of named headers next to its key and
 value. Use them for tracing IDs, content types and routing hints: metadata the
@@ -69,5 +72,5 @@ client versions keep working.
 ## Dead letters
 
 A dead-lettered record keeps the original record's headers. Its provenance
-still lives in the value envelope ([dlq.md](dlq.md)), so the envelope format is
+still lives in the value envelope ([Dead-letter queue](dlq.mdx)), so the envelope format is
 unchanged.

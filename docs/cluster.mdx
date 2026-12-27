@@ -1,4 +1,7 @@
-# Clustering, partition reassignment & the autobalancer
+---
+title: Clustering
+description: Partition ownership, reassignment, the autobalancer and the Raft controller.
+---
 
 MoonMQ's cluster layer (`src/cluster/`) turns a set of independent brokers
 into a statically-configured cluster that can **move partitions between
@@ -56,6 +59,7 @@ src/cluster/               the EXECUTION layer (actually moving them)
 4. **drain** — records that landed locally *during* the copy are streamed
    across. Because of step 3 the tail is stable; the drain terminates. If
    the drain fails, ownership is rolled back and the partition stays local.
+   With Raft enabled the tail is sent when the ownership change is applied.
 5. **offsets** — every group's committed offset for the partition is pushed
    to dest over `POST /cluster/offsets` (higher-wins per group on dest), so
    consumers resume where they left off instead of restarting. The local
@@ -83,6 +87,9 @@ connected to; no client changes are needed.
 Consumers on the source broker stop being served a moved partition the
 moment the cutover flips (`Broker:serves_partition`); consume it from the
 new owner.
+
+A broker that receives a forwarded record for a partition it no longer owns
+answers 409 with the owner's id, and the sender retries there once.
 
 ## The autobalancer loop
 
@@ -264,6 +271,13 @@ treat it as broker data, not as a cache.
 
 ## Boundaries (read before enabling)
 
+* **A failed copy leaves records on the destination.** Later moves of that
+  partition to the same broker are refused until its copy is removed.
+* **A crash between cutover and drain** leaves the last records on the old
+  owner.
+* **Do not move compacted partitions.** The copy renumbers offsets, so the
+  groups' committed offsets no longer match.
+
 * **Consumer groups span the cluster (2026-07-19), with caveats.** Each group
   hashes to ONE coordinator broker (`fnv1a(group_id)` over the sorted broker
   ids, `src/server/group_coordinator.lua`);
@@ -309,5 +323,5 @@ treat it as broker data, not as a cache.
 * **Internal topics (`__*`) never move.**
 * **Inter-broker HTTP is plaintext unless `Cluster.Tls` is set.** With it,
   the cluster listener and every peer client speak HTTPS (`Verify:
-  "required"` makes it mutual TLS) — see [security.md](security.md). Either
+  "required"` makes it mutual TLS) — see [Security](security.mdx). Either
   way, set `Token` and keep the port on a private network.

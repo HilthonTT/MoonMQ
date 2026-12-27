@@ -1,0 +1,69 @@
+---
+title: Introduction
+description: What MoonMQ is, what it does, and how to run it for the first time.
+---
+
+MoonMQ is a log-structured, partitioned message broker written in Lua 5.4.
+Clients speak a compact binary protocol over TCP to produce, fetch or
+subscribe, manage topics and commit consumer offsets. Topics are partitioned
+append-only logs with CRC-checked records on disk.
+
+## Quick start
+
+With Docker, following [the Docker guide](docker.mdx) for the credential:
+
+```bash
+git clone https://github.com/HilthonTT/MoonMQ && cd MoonMQ
+make docker
+```
+
+Or from a checkout on Debian or Ubuntu:
+
+```bash
+sudo apt install lua5.4 liblua5.4-dev luarocks build-essential libssl-dev zlib1g-dev
+sudo make deps
+make run
+```
+
+The broker listens on `127.0.0.1:9092` with the user `admin` and the password
+`admin`. Produce and consume from Lua:
+
+```lua
+local Client = require("src.client")
+local c = assert(Client.new{ host = "127.0.0.1", port = 9092,
+                             username = "admin", password = "admin" })
+
+assert(c:create_topic("orders", 4))
+assert(c:produce("orders", "customer-42", "order placed", { ["trace-id"] = "abc123" }))
+
+for _, record in ipairs(assert(c:fetch("orders", "billing", 100))) do
+    print(record.partition, record.offset, record.value)
+end
+```
+
+> [!WARNING]
+> The shipped credential is public, so the broker refuses to start with it on
+> anything but a loopback address. Every listener is plaintext until a `Tls`
+> block says otherwise. Read [Running in production](production.mdx) first.
+
+## What it does
+
+| Area | Features |
+| --- | --- |
+| **Storage** | Segmented log with time and offset indexes, group-commit fsync, retention, crash recovery, and an alternative backend with key compaction |
+| **Delivery** | Pull with `FETCH` or push with `SUBSCRIBE`, record headers, consumer groups with durable offsets, a dead-letter queue, batching on both sides |
+| **Correctness** | Idempotent producers, multi-partition transactions, `read_committed` consumers |
+| **Replication** | Elected leader, in-sync replica set for `acks=all`, high watermark, epoch-based truncation, clients that follow the leader |
+| **Cluster** | Static membership, live partition migration, an autobalancer, cluster-wide groups, an optional Raft controller |
+| **Security** | TLS and mTLS with reload on `SIGHUP`, per-user ACLs, SCRAM-SHA-256 with channel binding, client-certificate login, quotas |
+| **Operations** | Prometheus `/metrics`, JSON `/stats`, per-address lockout, an SQL-like console, an HTTP gateway |
+
+## What it does not do
+
+- One broker process is one operating system thread. Throughput per broker is
+  bounded by a single core.
+- Connections are multiplexed with `select(2)`, which caps a broker at roughly
+  960 clients.
+- Cluster membership is static. Adding a broker means changing the config of
+  every member.
+- It does not speak the Kafka protocol, and the only client is the Lua one.

@@ -1,4 +1,7 @@
-# Dead-letter queue
+---
+title: Dead-letter queue
+description: NACK, delivery limits and dead-letter topics.
+---
 
 MoonMQ's baseline redelivery is implicit at-least-once: an offset is only
 committed after a record is handed to the send layer, so an unprocessed record
@@ -26,7 +29,7 @@ loop.
    (`src/record/dlq_envelope.lua`) carrying its provenance: source topic,
    partition, offset, timestamp, the group that gave up, the attempt count,
    and the client-supplied reason. The value is stored decompressed. The
-   original record's [headers](headers.md) are copied onto the dead-letter
+   original record's [headers](headers.mdx) are copied onto the dead-letter
    record unchanged; provenance stays in the envelope so that format does not
    change.
 
