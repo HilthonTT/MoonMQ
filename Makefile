@@ -1,35 +1,11 @@
-LUA      ?= lua5.4
-LUAROCKS ?= luarocks-5.4
+LUA    ?= lua5.4
+DOCKER ?= docker
+IMAGE  ?= moonmq:local
 
+# Versions live in moonmq-scm-1.rockspec and scripts/install-rocks.sh.
+# System-wide installs need sudo; `make deps ROCKS_FLAGS=--local` does not.
 deps:
-	mkdir -p $${HOME}/.luarocks
-	$(LUAROCKS) config --scope user fs_use_modules false
-	$(LUAROCKS) install busted
-	$(LUAROCKS) install luasocket
-	$(LUAROCKS) install dkjson
-	# lua-zlib: gzip compression AND the fast CRC-32 (src/core/crc32.lua falls
-	# back to a ~46x slower pure-Lua loop without it).
-	$(LUAROCKS) install lua-zlib
-	# luaposix: fsync/ftruncate, signal handling, and syscall-based file I/O.
-	# Without it src/io/fs.lua forks a process for every directory check, on
-	# the reactor thread.
-	$(LUAROCKS) install luaposix
-	# luaossl: native PBKDF2. Without it password verification runs in pure
-	# Lua and costs seconds-to-minutes of reactor time per login (see the
-	# table in src/security/auth.lua). Needs libssl headers: on Debian/Ubuntu
-	# `apt-get install libssl-dev`.
-	$(LUAROCKS) install luaossl
-	# luasec: TLS for the client, metrics, cluster and replication listeners
-	# (src/io/tls.lua). Without it the broker still boots and only refuses
-	# configurations that ask for TLS. Same libssl headers as luaossl.
-	$(LUAROCKS) install luasec
-	$(LUAROCKS) install luacheck
-	$(LUAROCKS) install sirocco
-	$(LUAROCKS) install hump
-	$(LUAROCKS) install lpeg
-	$(LUAROCKS) install argparse
-	$(LUAROCKS) install compat53
-	LUAROCKS="$(LUAROCKS)" bash scripts/setup-deps.sh
+	bash scripts/install-rocks.sh --dev --console $(ROCKS_FLAGS)
 
 test:
 	busted
@@ -57,4 +33,12 @@ hash:
 	@test -n "$(PASSWORD)" || (echo "usage: make hash PASSWORD=mypass [ITER=10000] [SCRAM=1]" && exit 1)
 	@printf '%s\n' "$(PASSWORD)" | $(LUA) bin/moonmq-hash.lua - $(ITER) $(if $(SCRAM),--scram,)
 
-.PHONY: deps test smoke lint check run server gateway example hash
+docker:
+	$(DOCKER) build -t $(IMAGE) \
+		--build-arg GIT_COMMIT=$$(git rev-parse --short HEAD) \
+		--build-arg BUILD_TIME=$$(date -u +%Y-%m-%dT%H:%M:%SZ) .
+
+website:
+	cd website && npm ci && npm run build
+
+.PHONY: deps test smoke lint check run server gateway example hash docker website

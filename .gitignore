@@ -44,3 +44,6 @@ luac.out
 scripts/venv/
 scripts/__pycache__/
 data_server/
+
+# Credentials mounted by compose.yaml
+secrets/

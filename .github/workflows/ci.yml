@@ -4,10 +4,8 @@ on:
   push:
     branches: [ main ]
   pull_request:
-  # Weekly build with nothing pushed. The luarocks installs below are
-  # unpinned and Dependabot has no LuaRocks ecosystem (see dependabot.yml),
-  # so an upstream rock release is otherwise only discovered when it breaks
-  # someone's unrelated PR.
+  # Weekly build with nothing pushed: the rocks are pinned, but the Ubuntu
+  # packages and runner image underneath them are not.
   schedule:
     - cron: '0 6 * * 1'
 
@@ -48,23 +46,8 @@ jobs:
             build-essential unzip
 
       - name: Install Lua dependencies
-        # luarocks-5.4, NOT plain luarocks: the Debian/Ubuntu `luarocks`
-        # launcher defaults to Lua 5.1 (`luarocks config lua_version` → 5.1),
-        # so an unversioned install puts busted and every dep under 5.1 and
-        # the 5.4-only specs (string.pack, bitwise operators) error out.
-        # Same reason the Makefile's `make deps` uses luarocks-5.4.
-        run: |
-          sudo luarocks-5.4 install busted
-          sudo luarocks-5.4 install luasocket
-          sudo luarocks-5.4 install dkjson
-          sudo luarocks-5.4 install lua-zlib
-          sudo luarocks-5.4 install luaposix
-          sudo luarocks-5.4 install luaossl
-          # luasec: without it every TLS connection spec degrades to `pending`
-          # and only the config half runs, which is how a listener-side
-          # handshake regression would reach main unnoticed.
-          sudo luarocks-5.4 install luasec
-          sudo luarocks-5.4 install luacheck
+        # Pinned versions, shared with `make deps` and the Dockerfile.
+        run: sudo bash scripts/install-rocks.sh --dev
 
       - name: Verify toolchain targets Lua 5.4
         # Fail HERE, loudly, if busted ever binds to the wrong interpreter

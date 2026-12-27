@@ -1,0 +1,68 @@
+# A single broker with a persistent volume. First create its admin credential:
+#
+#   mkdir -p secrets
+#   docker compose build
+#   printf '%s' 'your password' \
+#     | docker run --rm -i moonmq:local hash --scram > secrets/admin_hash
+#   docker compose up -d
+#
+# The HTTP gateway is optional: `docker compose --profile gateway up -d` needs
+# secrets/gateway_token and secrets/gateway_password as well.
+
+x-hardening: &hardening
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+services:
+  broker:
+    build: .
+    image: moonmq:local
+    <<: *hardening
+    environment:
+      MOONMQ__Auth__Username: admin
+      MOONMQ__Auth__PasswordHash__FILE: /run/secrets/admin_hash
+    secrets: [admin_hash]
+    ports:
+      # Published on loopback because the listener is plaintext until
+      # Server.Tls is set. See docs/security.mdx before widening it.
+      - "127.0.0.1:9092:9092"
+    volumes:
+      - data:/var/lib/moonmq
+    ulimits:
+      nofile: 4096
+    # The broker closes its partitions on SIGTERM; give it time to fsync.
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  gateway:
+    image: moonmq:local
+    <<: *hardening
+    profiles: [gateway]
+    command: [gateway]
+    environment:
+      MOONMQ__Gateway__Host: 0.0.0.0
+      MOONMQ__Gateway__MoonMQHost: broker
+      MOONMQ__Gateway__MoonMQUsername: admin
+      MOONMQ__Gateway__MoonMQPassword__FILE: /run/secrets/gateway_password
+      MOONMQ__Gateway__Token__FILE: /run/secrets/gateway_token
+    secrets: [gateway_password, gateway_token]
+    ports:
+      - "127.0.0.1:8080:8080"
+    healthcheck:
+      disable: true
+    depends_on:
+      broker:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  data:
+
+secrets:
+  admin_hash:
+    file: ./secrets/admin_hash
+  gateway_password:
+    file: ./secrets/gateway_password
+  gateway_token:
+    file: ./secrets/gateway_token

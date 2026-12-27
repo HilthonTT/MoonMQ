@@ -1,7 +1,6 @@
 # Dependabot keeps the dependency surfaces GitHub can actually see up to
-# date. MoonMQ's Lua deps are installed by `make deps` / CI via luarocks, and
-# Dependabot has no LuaRocks ecosystem — those are bumped by hand in the
-# Makefile and .github/workflows/ci.yml.
+# date. Dependabot has no LuaRocks ecosystem, so the Lua rocks are bumped by
+# hand in moonmq-scm-1.rockspec (runtime) and scripts/install-rocks.sh (tools).
 version: 2
 
 updates:
@@ -52,3 +51,14 @@ updates:
         update-types:
           - minor
           - patch
+
+  # Base image in the Dockerfile.
+  - package-ecosystem: docker
+    directory: "/"
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "deps"
+    labels:
+      - dependencies
+      - docker

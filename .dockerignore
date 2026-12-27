@@ -1,0 +1,9 @@
+*
+!main.lua
+!appsettings.json
+!LICENSE
+!moonmq-scm-1.rockspec
+!bin
+!src
+!docker/entrypoint.sh
+!scripts/install-rocks.sh
